@@ -1,5 +1,41 @@
 ## Next
 
+## 7.2.7
+
+### Patch Changes
+
+- 20a5ae1: Request the remote config again when the network comes back or the app comes to the foreground after the first request failed, so session replay starts on launches that began offline.
+
+## 7.2.6
+
+### Patch Changes
+
+- 0760978: Narrow the R8 keep rules for session replay and surveys to the classes Gson reads and writes, so R8 can shrink and obfuscate the rest of both packages. The rules now ship in the `com.posthog:posthog` jar next to the classes they keep.
+- 48238fe: Move the R8 keep rules for the event and feature flag models, Gson and OkHttp from the `posthog-android` AAR into the `com.posthog:posthog` jar (`META-INF/proguard/posthog.pro`), next to the classes they keep. The AAR now ships only the Android rules. The OkHttp rules were in the AAR twice and are now in the jar once. A JVM app that shrinks `com.posthog:posthog` or `posthog-server` with R8 or the ProGuard Gradle plugin now gets these rules too.
+
+## 7.2.5
+
+### Patch Changes
+
+- d08a855: Keep more properties on minimal `$feature_flag_called` events:
+  
+  - The ingestion inputs `$ip`, `$raw_user_agent`, `$host`, `$timezone` and `$cookieless_extra` now stay on every minimal event, so GeoIP and cookieless processing read the same values they read on other events.
+  - `$referring_domain` and the utm and click-ID campaign properties stay, so a session that starts with a flag call keeps its attribution.
+  - On posthog-android, `$os_name`, `$os_version`, `$device_type`, `$app_version`, `$os`, `$browser`, `$browser_version`, `$viewport_width`, `$viewport_height` and `$current_url` stay when the event carries them, so a session that starts or ends with a flag call keeps its initial device properties and its entry and end URL. posthog-server does not send minimal flag call events today. When it does, it will strip these, because on a server they describe the request, not the host.
+
+## 7.2.4
+
+### Patch Changes
+
+- faf1657: Fix flags from a `/flags` response being lost from memory and from the cache when session replay has a linked flag, on the first load and after `reset()`.
+
+## 7.2.3
+
+### Patch Changes
+
+- 38833ba: Support device ID bucketing in local feature flag evaluation. Add `deviceId` to `PostHogEvaluateFlagsOptions`, `PostHogFeatureFlagOptions` and `PostHogFeatureFlagResultOptions`. A flag with `bucketing_identifier` set to `device_id` hashes the device ID instead of the distinct ID for the rollout and variant of its person conditions. Without an explicit device ID, a non-blank `$device_id` person property is used. Without either, every person condition whose filters match is inconclusive with `missing_context`, whatever its rollout or variants, so the flag falls back to `/flags` (or stays unresolved with `onlyEvaluateLocally`). A filter mismatch still resolves the condition locally, and a higher-precedence reason such as `unsupported_definition` is kept. Group-aggregated flags keep bucketing on the group key. An explicit device ID is sent to `/flags` as `$device_id` on fallback.
+- 38833ba: Evaluate experiment holdouts locally. A flag with a holdout now resolves to `holdout-<id>` for a held-out identifier, with the payload stored under that key, and otherwise continues with its release conditions, instead of falling back to `/flags` with `unsupported_definition`. Membership hashes `holdout-<bucketing value>` like `/flags`: the group key for a group flag, the device ID for a device-bucketed flag, otherwise the distinct ID. A device-bucketed person flag without a device ID and a holdout above 0%, 100% included, is inconclusive with `missing_context`, as is a group flag without its group key, unless the flag's definition carries a higher-precedence reason such as `unsupported_definition`. A holdout `id` written as an integral decimal such as `727.0`, as a cache provider decoding numbers as doubles stores it, is read as that id. Feature enrollment still wins over the holdout, and a holdout without an integral numeric `id` or a numeric `exclusion_percentage` counts as no holdout.
+
 ## 7.2.2
 
 ### Patch Changes

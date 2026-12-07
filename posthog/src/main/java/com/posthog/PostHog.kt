@@ -519,6 +519,7 @@ public class PostHog private constructor(
                 queue.start()
                 logsQueue.start()
                 aiQueue.start()
+                config.networkStatus?.register { reloadRemoteConfigIfNotLoaded() }
 
                 // Force the persisted OPT_OUT to hydrate before this passive push trigger: the
                 // manager reads config.optOut directly, and it is otherwise resolved lazily on
@@ -2885,6 +2886,12 @@ public class PostHog private constructor(
         return remoteConfig?.isMinimalFlagCalledEventsEnabled() == true
     }
 
+    // The sessions table takes a session's initial browser, OS, device type, viewport and entry URL
+    // from its first event, and its end URL from its last event. A flag call can be either event.
+    // Ingestion copies $os_name into $os. $app_version is static platform identity, like the OS.
+    override val minimalFlagCalledDeviceProperties: Set<String>
+        get() = MINIMAL_FEATURE_FLAG_CALLED_DEVICE_PROPERTIES
+
     public override fun getFeatureFlag(
         key: String,
         sendFeatureFlagEvent: Boolean?,
@@ -3099,6 +3106,15 @@ public class PostHog private constructor(
         synchronized(registeredOptionsLock) {
             getPreferences().setValue(REGISTERED_OPTIONS, getRegisteredOptions() + options)
         }
+    }
+
+    @PostHogInternal
+    override fun reloadRemoteConfigIfNotLoaded() {
+        if (!isEnabled() || remoteConfig?.shouldRetryRemoteConfig() != true) {
+            return
+        }
+        config?.logger?.log("Remote config hasn't loaded since setup, requesting it again.")
+        loadRemoteConfigRequest(internalOnFeatureFlagsLoaded())
     }
 
     @PostHogInternal
@@ -3466,6 +3482,20 @@ public class PostHog private constructor(
         private val IDENTITY_EVENTS =
             setOf("\$identify", "\$create_alias", "\$merge_dangerously", "\$groupidentify", "\$set", "\$set_once")
 
+        private val MINIMAL_FEATURE_FLAG_CALLED_DEVICE_PROPERTIES =
+            setOf(
+                "\$browser",
+                "\$browser_version",
+                "\$os",
+                "\$os_name",
+                "\$os_version",
+                "\$device_type",
+                "\$viewport_width",
+                "\$viewport_height",
+                "\$current_url",
+                "\$app_version",
+            )
+
         /**
          * Captures application log records into PostHog's logs product
          * (separate from product analytics events). Forwards to the shared
@@ -3820,6 +3850,11 @@ public class PostHog private constructor(
         @PostHogInternal
         override fun unregisterOptionsForWrapper(key: String) {
             shared.unregisterOptionsForWrapper(key)
+        }
+
+        @PostHogInternal
+        override fun reloadRemoteConfigIfNotLoaded() {
+            shared.reloadRemoteConfigIfNotLoaded()
         }
 
         override fun isSessionActive(): Boolean {

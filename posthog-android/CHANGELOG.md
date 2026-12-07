@@ -1,5 +1,34 @@
 ## Next
 
+## 4.2.6
+
+### Patch Changes
+
+- 20a5ae1: Request the remote config again when the network comes back or the app comes to the foreground after the first request failed, so session replay starts on launches that began offline.
+
+## 4.2.5
+
+### Patch Changes
+
+- 0760978: Narrow the R8 keep rules for session replay and surveys to the classes Gson reads and writes, so R8 can shrink and obfuscate the rest of both packages. The rules now ship in the `com.posthog:posthog` jar next to the classes they keep.
+- 48238fe: Move the R8 keep rules for the event and feature flag models, Gson and OkHttp from the `posthog-android` AAR into the `com.posthog:posthog` jar (`META-INF/proguard/posthog.pro`), next to the classes they keep. The AAR now ships only the Android rules. The OkHttp rules were in the AAR twice and are now in the jar once. A JVM app that shrinks `com.posthog:posthog` or `posthog-server` with R8 or the ProGuard Gradle plugin now gets these rules too.
+
+## 4.2.4
+
+### Patch Changes
+
+- d08a855: Keep more properties on minimal `$feature_flag_called` events:
+  
+  - The ingestion inputs `$ip`, `$raw_user_agent`, `$host`, `$timezone` and `$cookieless_extra` now stay on every minimal event, so GeoIP and cookieless processing read the same values they read on other events.
+  - `$referring_domain` and the utm and click-ID campaign properties stay, so a session that starts with a flag call keeps its attribution.
+  - On posthog-android, `$os_name`, `$os_version`, `$device_type`, `$app_version`, `$os`, `$browser`, `$browser_version`, `$viewport_width`, `$viewport_height` and `$current_url` stay when the event carries them, so a session that starts or ends with a flag call keeps its initial device properties and its entry and end URL. posthog-server does not send minimal flag call events today. When it does, it will strip these, because on a server they describe the request, not the host.
+
+## 4.2.3
+
+### Patch Changes
+
+- faf1657: Fix flags from a `/flags` response being lost from memory and from the cache when session replay has a linked flag, on the first load and after `reset()`.
+
 ## 4.2.2
 
 ### Patch Changes
