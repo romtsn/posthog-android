@@ -1,5 +1,7 @@
 package com.posthog
 
+import com.posthog.errortracking.PostHogErrorTrackingAutoCaptureIntegration
+import com.posthog.internal.PostHogApiEndpoint
 import com.posthog.internal.PostHogBatchEvent
 import com.posthog.internal.PostHogContext
 import com.posthog.internal.PostHogDateProvider
@@ -25,11 +27,14 @@ import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogPreferences.Companion.SURVEYS
 import com.posthog.internal.PostHogPrintLogger
 import com.posthog.internal.PostHogPushSubscriptionReceiver
+import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.PostHogSendCachedEventsIntegration
 import com.posthog.internal.PostHogSerializer
 import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.internal.errortracking.PostHogThrowable
+import com.posthog.internal.errortracking.UncaughtExceptionHandlerAdapter
+import com.posthog.internal.replay.PostHogReplayCrashIntegration
 import com.posthog.internal.surveys.PostHogSurveysHandler
 import com.posthog.surveys.Survey
 import com.posthog.vendor.uuid.TimeBasedEpochGenerator
@@ -57,6 +62,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 private const val SDK_EVENT = "\$sdk_event"
@@ -109,10 +115,18 @@ internal class PostHogTest {
         exceptionStepsEnabled: Boolean = true,
         exceptionStepsMaxBytes: Int = 32768,
         sessionReplay: Boolean = false,
+        errorTrackingAutoCapture: Boolean = false,
         disableGeoIp: Boolean = false,
+        queueProvider: ((PostHogApiEndpoint) -> PostHogQueueInterface<PostHogEvent>)? = null,
     ): PostHogInterface {
         config =
-            PostHogConfig(PROJECT_TOKEN, host).apply {
+            (
+                if (queueProvider != null) {
+                    PostHogConfig(PROJECT_TOKEN, host, queueProvider = { _, _, endpoint, _, _ -> queueProvider(endpoint) })
+                } else {
+                    PostHogConfig(PROJECT_TOKEN, host)
+                }
+            ).apply {
                 // for testing
                 this.flushAt = flushAt
                 this.storagePrefix = File(storagePrefix, "events").absolutePath
@@ -137,6 +151,7 @@ internal class PostHogTest {
                 this.context = context
                 this.personProfiles = personProfiles
                 this.sessionReplay = sessionReplay
+                this.errorTrackingConfig.autoCapture = errorTrackingAutoCapture
                 this.disableGeoIp = disableGeoIp
             }
         return PostHog.withInternal(
@@ -2113,6 +2128,265 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `an uncaught exception sends the pending replay batch after capturing it and before delegating`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val calls = mutableListOf<String>()
+        val sut =
+            getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay) { endpoint ->
+                object : PostHogQueueInterface<PostHogEvent> {
+                    override val size = 0
+
+                    override fun add(record: PostHogEvent) {}
+
+                    override fun flush() {
+                        if (endpoint == PostHogApiEndpoint.BATCH) calls.add("flush")
+                    }
+
+                    override fun clear() {}
+
+                    override fun start() {}
+
+                    override fun stop() {}
+                }
+            }
+        val replayTimeouts = mutableListOf<Long>()
+        replay.onSendPendingReplayEvents = { timeoutMs ->
+            calls.add("replay after ${replay.lastEventName}")
+            replayTimeouts.add(timeoutMs)
+        }
+        val previous = Thread.UncaughtExceptionHandler { _, _ -> calls.add("delegate") }
+        var installed: Thread.UncaughtExceptionHandler? = previous
+        val adapter =
+            object : UncaughtExceptionHandlerAdapter {
+                override fun getDefaultUncaughtExceptionHandler() = installed
+
+                override fun setDefaultUncaughtExceptionHandler(exceptionHandler: Thread.UncaughtExceptionHandler?) {
+                    installed = exceptionHandler
+                }
+            }
+        val crashHandler = PostHogErrorTrackingAutoCaptureIntegration(config, adapter, enabledGate = { true })
+        crashHandler.install(sut)
+        try {
+            crashHandler.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(listOf("replay after \$exception", "flush", "delegate"), calls)
+            // Bounded, so a busy replay executor can't hang the crash.
+            assertTrue(replayTimeouts.single() in 1..1_000)
+        } finally {
+            crashHandler.uninstall()
+            sut.close()
+        }
+    }
+
+    // Records the default handler the way Thread does, without touching the JVM's.
+    private class FakeHandlerAdapter(var installed: Thread.UncaughtExceptionHandler?) : UncaughtExceptionHandlerAdapter {
+        override fun getDefaultUncaughtExceptionHandler() = installed
+
+        override fun setDefaultUncaughtExceptionHandler(exceptionHandler: Thread.UncaughtExceptionHandler?) {
+            installed = exceptionHandler
+        }
+    }
+
+    @Test
+    fun `without exception autocapture, an uncaught exception sends the pending replay batch and still delegates`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
+        val calls = mutableListOf<String>()
+        val replayTimeouts = mutableListOf<Long>()
+        replay.onSendPendingReplayEvents = { timeoutMs ->
+            calls.add("replay")
+            replayTimeouts.add(timeoutMs)
+        }
+        val previous = Thread.UncaughtExceptionHandler { _, _ -> calls.add("delegate") }
+        val adapter = FakeHandlerAdapter(previous)
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCaptureHandlesCrash = { false }, adapter)
+        crashHandler.install(sut)
+        try {
+            adapter.installed!!.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(listOf("replay", "delegate"), calls)
+            assertTrue(replayTimeouts.single() in 1..1_000)
+            // Replay only: no $exception is captured.
+            assertNotEquals("\$exception", replay.lastEventName)
+        } finally {
+            crashHandler.uninstall()
+            sut.close()
+        }
+        assertSame(previous, adapter.installed)
+    }
+
+    @Test
+    fun `with exception autocapture on, an uncaught exception sends the pending replay batch once`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
+        var replaySends = 0
+        replay.onSendPendingReplayEvents = { replaySends++ }
+        var delegated = 0
+        val adapter = FakeHandlerAdapter(Thread.UncaughtExceptionHandler { _, _ -> delegated++ })
+        val autoCapture = PostHogErrorTrackingAutoCaptureIntegration(config, adapter, enabledGate = { true })
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCapture::capturesUncaughtExceptions, adapter)
+        // The order setup() installs them in: the replay handler ends up first in the chain.
+        autoCapture.install(sut)
+        crashHandler.install(sut)
+        try {
+            adapter.installed!!.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(1, replaySends)
+            assertEquals(1, delegated)
+        } finally {
+            crashHandler.uninstall()
+            autoCapture.uninstall()
+            sut.close()
+        }
+    }
+
+    @Test
+    fun `the replay crash handler still delegates when the client closes during the send`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
+        var delegated = 0
+        val adapter = FakeHandlerAdapter(Thread.UncaughtExceptionHandler { _, _ -> delegated++ })
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCaptureHandlesCrash = { false }, adapter)
+        crashHandler.install(sut)
+        // A close() on another thread while the crashing thread waits on the send.
+        replay.onSendPendingReplayEvents = { crashHandler.uninstall() }
+        try {
+            crashHandler.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(1, delegated)
+        } finally {
+            sut.close()
+        }
+    }
+
+    @Test
+    fun `the replay crash send waits for a busy replay queue to write the batch to disk`() {
+        val http = mockHttp()
+        val storagePrefix = tmpDir.newFolder().absolutePath
+        val replay = PostHogSessionReplayHandlerFake(true)
+        // A high flushAt keeps the batch on disk instead of uploading it.
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                flushAt = 100,
+                storagePrefix = storagePrefix,
+                preloadFeatureFlags = false,
+                integration = replay,
+            )
+        // What the replay integration's send does: capture the batch into the replay queue.
+        replay.onSendPendingReplayEvents = { sut.capture("\$snapshot", properties = props) }
+        val snapshotsDir = File(storagePrefix, "snapshots")
+        var filesWhenDelegated = -1
+        val adapter =
+            FakeHandlerAdapter(Thread.UncaughtExceptionHandler { _, _ -> filesWhenDelegated = snapshotsDir.walk().count { it.isFile } })
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCaptureHandlesCrash = { false }, adapter)
+        crashHandler.install(sut)
+        // Earlier work still holds the replay queue's executor.
+        replayQueueExecutor.submit { Thread.sleep(100) }
+        try {
+            adapter.installed!!.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(1, filesWhenDelegated)
+        } finally {
+            crashHandler.uninstall()
+            sut.close()
+        }
+    }
+
+    @Test
+    fun `an uninstalled replay crash handler left in the chain sends nothing but still delegates`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
+        var replaySends = 0
+        replay.onSendPendingReplayEvents = { replaySends++ }
+        var delegated = 0
+        val adapter = FakeHandlerAdapter(Thread.UncaughtExceptionHandler { _, _ -> delegated++ })
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCaptureHandlesCrash = { false }, adapter)
+        crashHandler.install(sut)
+        // A handler installed after ours keeps it as its delegate, so uninstall can't unlink it.
+        val later = Thread.UncaughtExceptionHandler { thread, throwable -> crashHandler.uncaughtException(thread, throwable) }
+        adapter.installed = later
+        crashHandler.uninstall()
+        try {
+            assertSame(later, adapter.installed)
+            later.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(0, replaySends)
+            assertEquals(1, delegated)
+        } finally {
+            sut.close()
+        }
+    }
+
+    @Test
+    fun `setup links the replay crash handler only when session replay is enabled, and close unlinks it`() {
+        val http = mockHttp()
+        val original = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            val withoutReplay = getSut(http.url("/").toString(), preloadFeatureFlags = false)
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+            withoutReplay.close()
+
+            val withReplay = getSut(http.url("/").toString(), preloadFeatureFlags = false, sessionReplay = true)
+            assertTrue(Thread.getDefaultUncaughtExceptionHandler() is PostHogReplayCrashIntegration)
+            withReplay.close()
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(original)
+        }
+    }
+
+    @Test
+    fun `with session replay and exception autocapture on, close restores the handler chain`() {
+        val http = mockHttp()
+        val original = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            val first = getSut(http.url("/").toString(), preloadFeatureFlags = false, sessionReplay = true, errorTrackingAutoCapture = true)
+            first.close()
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+
+            // A client set up again still links its exception autocapture.
+            val second =
+                getSut(http.url("/").toString(), preloadFeatureFlags = false, sessionReplay = true, errorTrackingAutoCapture = true)
+            assertIs<PostHogReplayCrashIntegration>(Thread.getDefaultUncaughtExceptionHandler())
+            assertTrue(
+                config.integrations.filterIsInstance<PostHogErrorTrackingAutoCaptureIntegration>().single().capturesUncaughtExceptions(),
+            )
+            second.close()
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(original)
+            PostHogErrorTrackingAutoCaptureIntegration.resetForTests()
+        }
+    }
+
+    @Test
+    fun `close restores the handler chain when exception autocapture links after the replay crash handler`() {
+        val http = mockHttp()
+        val original = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, sessionReplay = true)
+            val autoCapture = config.integrations.filterIsInstance<PostHogErrorTrackingAutoCaptureIntegration>().single()
+            // What a fresh remote config turning autocapture on does after setup.
+            config.errorTrackingConfig.autoCapture = true
+            autoCapture.install(sut)
+            assertSame(autoCapture, Thread.getDefaultUncaughtExceptionHandler())
+
+            sut.close()
+
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(original)
+            PostHogErrorTrackingAutoCaptureIntegration.resetForTests()
+        }
+    }
+
+    @Test
     fun `session replay handler is not told about an event beforeSend dropped`() {
         val http = mockHttp()
         val integration = PostHogSessionReplayHandlerFake(true)
@@ -2815,8 +3089,6 @@ internal class PostHogTest {
         val pending = integration.screenCaptureInFlightOnSessionIdChanged
 
         PostHogSessionManager.setDateProvider(com.posthog.internal.PostHogDeviceDateProvider())
-        sut.close()
-        http.shutdown()
         return pending
     }
 
@@ -5717,7 +5989,7 @@ internal class PostHogTest {
     }
 
     @Test
-    fun `send feature flag called when session starts`() {
+    fun `does not send feature flag called for the v1 linked flag when session starts`() {
         val file = File("src/test/resources/json/basic-flags-recording-bool-linked-enabled.json")
         val responseFlagsApi = file.readText()
 
@@ -5734,7 +6006,7 @@ internal class PostHogTest {
         val url = http.url("/")
 
         // Recording config comes from /config (cached); the /flags reload re-arms from the cache and
-        // evaluates the linked flag, which is what fires $feature_flag_called.
+        // evaluates the linked flag.
         val cachePreferences = PostHogMemoryPreferences()
         cachePreferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
 
@@ -5758,12 +6030,11 @@ internal class PostHogTest {
 
         queueExecutor.shutdownAndAwaitTermination()
 
-        val request = http.takeRequest()
-        val content = request.body.unGzip()
-        val batch = serializer.deserialize<PostHogBatchEvent>(content.reader())
-
-        val theEvent = batch.batch.first()
-        assertEquals("\$feature_flag_called", theEvent.event)
+        val events =
+            http.takeRequest(1, TimeUnit.SECONDS)?.let {
+                serializer.deserialize<PostHogBatchEvent>(it.body.unGzip().reader()).batch
+            }.orEmpty()
+        assertTrue(events.none { it.event == "\$feature_flag_called" })
 
         sut.close()
     }
@@ -5843,8 +6114,7 @@ internal class PostHogTest {
             )
 
         assertResponseFlagsServedAndPersisted(sut, cachePreferences)
-        assertEquals(1, linkedFlagCalled.size)
-        assertEquals(true, linkedFlagCalled.single().properties?.get("\$feature_flag_response"))
+        assertTrue(linkedFlagCalled.isEmpty())
     }
 
     @Test
@@ -5856,7 +6126,7 @@ internal class PostHogTest {
             )
 
         assertResponseFlagsServedAndPersisted(sut, cachePreferences)
-        assertEquals(1, linkedFlagCalled.size)
+        assertTrue(linkedFlagCalled.isEmpty())
     }
 
     @Test
@@ -5869,51 +6139,215 @@ internal class PostHogTest {
     }
 
     @Test
-    fun `does not send feature flag called when session starts if sendFeatureFlagEvent is false`() {
-        val file = File("src/test/resources/json/basic-flags-recording-bool-linked-enabled.json")
-        val responseFlagsApi = file.readText()
+    fun `a first flags load with a v2 flag leg keeps the response flags in memory and on disk`() {
+        val (sut, cachePreferences, flagLegCalled) =
+            loadFlagsWithCachedReplayConfig(v2FlagLegRecording("session-replay-flag"), resetFirst = false)
 
-        val http =
-            mockHttp(
-                response =
-                    MockResponse()
-                        .setBody(responseFlagsApi),
-            )
-        http.enqueue(
-            MockResponse()
-                .setBody(""),
-        )
-        val url = http.url("/")
+        assertResponseFlagsServedAndPersisted(sut, cachePreferences)
+        assertTrue(flagLegCalled.isEmpty())
+    }
 
-        // Recording config comes from /config (cached); the /flags reload re-arms from the cache and
-        // evaluates the linked flag. With sendFeatureFlagEvent = false, no $feature_flag_called fires.
+    @Test
+    fun `a flags load after reset with a v2 flag leg serves the new flags`() {
+        val (sut, cachePreferences, flagLegCalled) =
+            loadFlagsWithCachedReplayConfig(v2FlagLegRecording("session-replay-flag"), resetFirst = true)
+
+        assertResponseFlagsServedAndPersisted(sut, cachePreferences)
+        assertTrue(flagLegCalled.isEmpty())
+    }
+
+    private fun assertReplayFlagSilentThenAppReadSends(sessionReplay: Map<String, Any>) {
+        val http = linkedFlagFlagsServer()
         val cachePreferences = PostHogMemoryPreferences()
-        cachePreferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
-
-        val integration = PostHogSessionReplayHandlerFake(true)
+        cachePreferences.setValue(SESSION_REPLAY, sessionReplay)
+        val events = CopyOnWriteArrayList<PostHogEvent>()
         val sut =
             getSut(
-                url.toString(),
+                http.url("/").toString(),
                 preloadFeatureFlags = false,
-                integration = integration,
-                sendFeatureFlagEvent = false,
+                integration = PostHogSessionReplayHandlerFake(true),
                 cachePreferences = cachePreferences,
+                beforeSend = { event ->
+                    events.add(event)
+                    event
+                },
             )
 
         sut.reloadFeatureFlags()
+        remoteConfigExecutor.awaitExecution()
+        assertTrue(linkedFlagCalledEvents(events.toList()).isEmpty())
 
+        assertEquals(true, sut.getFeatureFlag("session-replay-flag"))
+
+        val appRead = linkedFlagCalledEvents(events.toList())
+        assertEquals(1, appRead.size)
+        assertEquals(true, appRead.single().properties?.get("\$feature_flag_response"))
+    }
+
+    @Test
+    fun `v1 linked flag sends no feature flag called, then an app read of the same flag sends one`() {
+        assertReplayFlagSilentThenAppReadSends(mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+    }
+
+    @Test
+    fun `v2 flag leg sends no feature flag called, then an app read of the same flag sends one`() {
+        assertReplayFlagSilentThenAppReadSends(v2FlagLegRecording("session-replay-flag"))
+    }
+
+    private fun v2FlagLegRecording(vararg flags: String) =
+        mapOf(
+            "endpoint" to "/b/",
+            "version" to 2,
+            "triggerGroups" to
+                flags.mapIndexed { index, flag ->
+                    mapOf("id" to "g$index", "sampleRate" to 1.0, "conditions" to mapOf("flag" to flag))
+                },
+        )
+
+    private fun featureFlagCalledEventsAfterReloads(
+        cachedRecording: Map<String, Any?>,
+        reloads: Int = 1,
+    ): List<PostHogEvent> {
+        val flagsResponse = File("src/test/resources/json/basic-flags-recording-bool-linked-enabled.json").readText()
+        val http = mockHttp(total = reloads + 3, response = MockResponse().setBody(flagsResponse))
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, cachedRecording)
+
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                integration = PostHogSessionReplayHandlerFake(true),
+                cachePreferences = cachePreferences,
+            )
+
+        val requests = mutableListOf<RecordedRequest>()
+        repeat(reloads) {
+            val loaded = CountDownLatch(1)
+            sut.reloadFeatureFlags { loaded.countDown() }
+            assertTrue(loaded.await(5, TimeUnit.SECONDS), "flags reload should complete")
+            requests.add(http.takeRequest())
+        }
         remoteConfigExecutor.shutdownAndAwaitTermination()
 
-        // remove from the http queue
-        http.takeRequest()
-
         sut.startSessionReplay()
-
         queueExecutor.shutdownAndAwaitTermination()
 
-        assertEquals(0, http.requestCount - 1)
-
+        while (true) {
+            requests.add(http.takeRequest(1, TimeUnit.SECONDS) ?: break)
+        }
         sut.close()
+
+        val events = mutableListOf<PostHogEvent>()
+        for (request in requests) {
+            events.addAll(serializer.deserialize<PostHogBatchEvent>(request.body.unGzip().reader()).batch.orEmpty())
+        }
+
+        return events.filter { it.event == "\$feature_flag_called" }
+    }
+
+    @Test
+    fun `does not send feature flag called for a v2 trigger group flag leg`() {
+        val events = featureFlagCalledEventsAfterReloads(v2FlagLegRecording("session-replay-flag"))
+
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun `repeated flags reloads with a linked flag send no feature flag called`() {
+        val events =
+            featureFlagCalledEventsAfterReloads(
+                mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"),
+                reloads = 3,
+            )
+
+        assertTrue(events.isEmpty())
+    }
+
+    private fun reSetupFlagCalledEvents(cachedRecording: Map<String, Any?>): List<PostHogEvent> {
+        val http = mockHttp()
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, cachedRecording)
+        cachePreferences.setValue(FEATURE_FLAGS, mapOf("session-replay-flag" to true))
+
+        // first setup: preload runs before remoteConfigHolder exists, so it can't reach sendFeatureFlagCalled
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, cachePreferences = cachePreferences)
+        sut.close()
+
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        val newConfig =
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                storagePrefix = tmpDir.newFolder().absolutePath
+                preloadFeatureFlags = false
+                this.cachePreferences = cachePreferences
+                addBeforeSend { event ->
+                    if (event.event == "\$feature_flag_called") flagCalled.add(event)
+                    event
+                }
+            }
+        sut.setup(newConfig)
+
+        assertEquals(true, sut.getFeatureFlag("session-replay-flag"))
+        sut.close()
+        return flagCalled.filter { it.properties?.get("\$feature_flag") == "session-replay-flag" }
+    }
+
+    @Test
+    fun `during re-setup a v2 flag leg preload does not suppress the first app read exposure`() {
+        val events =
+            reSetupFlagCalledEvents(
+                mapOf(
+                    "endpoint" to "/b/",
+                    "version" to 2,
+                    "triggerGroups" to
+                        listOf(mapOf("id" to "g0", "sampleRate" to 1.0, "conditions" to mapOf("flag" to "session-replay-flag"))),
+                ),
+            )
+
+        assertEquals(1, events.size)
+    }
+
+    @Test
+    fun `during re-setup a v1 linked flag preload does not suppress the first app read exposure`() {
+        val events = reSetupFlagCalledEvents(mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+
+        assertEquals(1, events.size)
+    }
+
+    @Test
+    fun `feature flag read while opted out sends its feature flag called event on the read after optIn`() {
+        val http = linkedFlagFlagsServer()
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                optOut = true,
+                beforeSend = { event ->
+                    if (event.event == "\$feature_flag_called") flagCalled.add(event)
+                    event
+                },
+            )
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.awaitExecution()
+        sut.getFeatureFlag("session-replay-flag")
+        assertTrue(flagCalled.isEmpty())
+
+        sut.optIn()
+        sut.getFeatureFlag("session-replay-flag")
+
+        assertEquals(1, flagCalled.count { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+    }
+
+    @Test
+    fun `v1 linkedFlag next to v2 groups sends no feature flag called event for either flag`() {
+        val events =
+            featureFlagCalledEventsAfterReloads(
+                v2FlagLegRecording("4535-funnel-bar-viz") + mapOf("linkedFlag" to "session-replay-flag"),
+            )
+
+        assertTrue(events.isEmpty())
     }
 
     @Test

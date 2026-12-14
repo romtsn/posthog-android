@@ -2,8 +2,10 @@ package com.posthog.android.replay
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -25,6 +27,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.view.MotionEvent
 import android.view.PixelCopy
@@ -64,6 +67,7 @@ import androidx.core.view.WindowInsetsCompat
 import com.posthog.PostHogEventName
 import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
+import com.posthog.PostHogInternal
 import com.posthog.android.PostHogAndroidConfig
 import com.posthog.android.internal.MainHandler
 import com.posthog.android.internal.densityValue
@@ -102,7 +106,6 @@ import com.posthog.internal.replay.RRMouseInteraction
 import com.posthog.internal.replay.RRMutatedNode
 import com.posthog.internal.replay.RRRemovedNode
 import com.posthog.internal.replay.RRWireframe
-import com.posthog.internal.replay.capture
 import curtains.Curtains
 import curtains.DispatchState
 import curtains.OnRootViewsChangedListener
@@ -113,6 +116,7 @@ import curtains.touchEventInterceptors
 import curtains.windowAttachCount
 import java.lang.ref.WeakReference
 import java.util.Collections
+import java.util.Date
 import java.util.IdentityHashMap
 import java.util.WeakHashMap
 import java.util.concurrent.CountDownLatch
@@ -188,12 +192,11 @@ public class PostHogReplayIntegration(
         val keyboardEvent: RRCustomEvent?,
     )
 
-    private val passwordInputTypes =
+    private val textPasswordVariations =
         setOf(
             InputType.TYPE_TEXT_VARIATION_PASSWORD,
             InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
             InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
-            InputType.TYPE_NUMBER_VARIATION_PASSWORD,
         )
 
     internal constructor(
@@ -299,7 +302,8 @@ public class PostHogReplayIntegration(
 
     // True while recording optimistically off the disk-cached session-replay flag and the first
     // live remote config is still pending. Snapshots are buffered (not persisted) until the server
-    // confirms or rejects the flag. Always read/written under [bufferingLock].
+    // confirms or rejects the flag. Written under [bufferingLock]; stop() reads it without the lock.
+    @Volatile
     private var awaitingFirstRemoteConfig: Boolean = false
 
     // Bumped every time the gate is (re-)armed for a new session/identity. [resolveFirstRemoteConfig]
@@ -320,6 +324,11 @@ public class PostHogReplayIntegration(
     private val maskingGeneration = AtomicInteger(0)
     private val captureMasking = ThreadLocal<ReplayCaptureMasking?>()
 
+    // Set around the capture of a batch that finalizes an explicit stop(), so the replay queue (which
+    // reads [replayBufferDelegate] on this thread) persists it after recording turned off. Holds the
+    // stopped recording's buffer epoch, so a later session's buffer is never treated as its.
+    private val finalizingStopCapture = ThreadLocal<Long>()
+
     private val replayBufferDelegate =
         object : PostHogReplayBufferDelegate {
             override val isBuffering: Boolean
@@ -328,7 +337,29 @@ public class PostHogReplayIntegration(
             override fun shouldBufferSnapshot(): Boolean = this@PostHogReplayIntegration.shouldBufferSnapshot()
 
             override val isActive: Boolean
-                get() = this@PostHogReplayIntegration.isSessionReplayActive
+                get() = this@PostHogReplayIntegration.isSessionReplayActive || finalizingStopCapture.get() != null
+
+            override val finalizingStopEpoch: Long?
+                get() = finalizingStopCapture.get()
+
+            override fun finalizingStop(
+                epoch: Long,
+                block: () -> Unit,
+            ) {
+                // Checked again here: the flag can turn off while the queued add() waits, and the
+                // mark would then release the buffered recording.
+                if (!isSessionReplayFlagActive()) {
+                    block()
+                    return
+                }
+                val previous = finalizingStopCapture.get()
+                finalizingStopCapture.set(epoch)
+                try {
+                    block()
+                } finally {
+                    if (previous == null) finalizingStopCapture.remove() else finalizingStopCapture.set(previous)
+                }
+            }
 
             override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {
                 this@PostHogReplayIntegration.onReplayBufferSnapshot(replayQueue)
@@ -1024,11 +1055,266 @@ public class PostHogReplayIntegration(
         }
 
         if (mouseInteractions.isNotEmpty()) {
-            // TODO: we can probably batch those
-            // if we batch them, we need to be aware that the order of the events matters
-            // also because if we send a mouse interaction later, it might be attached to the wrong
-            // screen
-            mouseInteractions.capture(postHog)
+            bufferReplayEvents(mouseInteractions, epoch = null, sendNow = false)
+        }
+    }
+
+    // One $snapshot per batch of touches instead of one per touch: the queue writes a file per event.
+    // Console logs and network requests are sent right away with the touches pending before them: they
+    // are what explains a crash, and the batch would hold them in memory for up to 2 s. Executor-only;
+    // timers hop back onto it. A batch arrives up to 2 s after its records, so it is re-gated when sent:
+    // records pending at a session change, an internal stop or a replay buffer clear are dropped.
+    private val pendingEvents = mutableListOf<RREvent>()
+    private var pendingSessionId: String? = null
+    private var pendingPostHog: PostHogInterface? = null
+    private var pendingQueue: PostHogReplayQueue? = null
+    private var pendingEpoch: Long = 0
+    private var pendingFirstUptimeMs: Long = 0
+    private var pendingDueUptimeMs: Long = 0
+
+    // The single scheduled batch check: it hops to [executor], which sends the batch when due or
+    // schedules the check again.
+    private val batchCheck =
+        Runnable {
+            try {
+                executor.submit {
+                    try {
+                        sendBatchIfDue()
+                    } catch (e: Throwable) {
+                        config.logger.log("Sending replay events failed: $e.")
+                    }
+                }
+            } catch (e: Throwable) {
+                config.logger.log("Scheduling replay events failed: $e.")
+            }
+        }
+
+    // The session an explicit stop() ended, so any send of its batch finalizes it. Set in the
+    // stop's lock acquisition, cleared when recording starts again. Guarded by [decorViews].
+    private var stoppedSessionId: String? = null
+
+    // The replay executor's thread, as seen by the batch work, so a crash on it sends the batch inline
+    // instead of waiting on itself.
+    @Volatile
+    private var batchThread: Thread? = null
+
+    /**
+     * Sends replay plugin records (console logs, network requests) now, with the touches still
+     * pending before them. Any thread.
+     */
+    @PostHogInternal
+    override fun captureReplayEvents(events: List<RREvent>): Boolean {
+        if (events.isEmpty()) return true
+        // Taken with the records, so a replay buffer cleared before they reach the batch drops them.
+        val epoch = replayQueue?.bufferEpoch ?: 0
+        try {
+            executor.submit {
+                try {
+                    bufferReplayEvents(events, epoch, sendNow = true)
+                } catch (e: Throwable) {
+                    config.logger.log("Buffering replay events failed: $e.")
+                }
+            }
+        } catch (e: Throwable) {
+            config.logger.log("Scheduling replay events failed: $e.")
+        }
+        return true
+    }
+
+    // [epoch] null reads it now, after the session lookup, which can rotate the session and clear
+    // the replay buffer. [sendNow] sends the batch with these records instead of waiting.
+    private fun bufferReplayEvents(
+        events: List<RREvent>,
+        epoch: Long?,
+        sendNow: Boolean,
+    ) {
+        batchThread = Thread.currentThread()
+        // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
+        val sessionId = PostHogSessionManager.getActiveSessionId()?.toString() ?: return
+        // Null once uninstalled (close, opt-out): nothing could send a batch started now.
+        val client = postHog ?: return
+        val queue = replayQueue
+        val recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
+        synchronized(decorViews) {
+            if (!isActive() || replaySessionId != sessionId) return
+        }
+        if (pendingEvents.isNotEmpty() && (sessionId != pendingSessionId || recordEpoch != pendingEpoch)) {
+            sendPendingEvents()
+        }
+        val now = SystemClock.uptimeMillis()
+        if (pendingEvents.isEmpty()) {
+            pendingSessionId = sessionId
+            pendingPostHog = client
+            pendingQueue = queue
+            pendingEpoch = recordEpoch
+            pendingFirstUptimeMs = now
+        }
+        pendingEvents.addAll(events)
+        // A full batch goes now too: a $snapshot over the upload size limit is rejected whole.
+        if (sendNow || pendingEvents.size >= EVENT_BATCH_MAX_RECORDS) {
+            sendPendingEvents()
+            return
+        }
+        pendingDueUptimeMs = min(now + EVENT_BATCH_IDLE_DELAY_MS, pendingFirstUptimeMs + EVENT_BATCH_MAX_DELAY_MS)
+        scheduleBatchCheck()
+    }
+
+    // Replaces any scheduled check, so at most one is pending.
+    private fun scheduleBatchCheck() {
+        mainHandler.handler.removeCallbacks(batchCheck)
+        mainHandler.handler.postAtTime(batchCheck, pendingDueUptimeMs)
+    }
+
+    private fun sendBatchIfDue() {
+        if (pendingEvents.isEmpty()) return
+        if (SystemClock.uptimeMillis() >= pendingDueUptimeMs) {
+            sendPendingEvents()
+        } else {
+            scheduleBatchCheck()
+        }
+    }
+
+    // Sends the batch, then flushes the replay queue even when a batch check already sent it, so it
+    // isn't left for the next periodic flush. The queue is read then: uninstall (close, opt-out)
+    // nulls it, which skips the flush.
+    private fun submitSendAndFlush() {
+        try {
+            executor.submit {
+                try {
+                    sendPendingEvents()
+                    replayQueue?.flush()
+                } catch (e: Throwable) {
+                    config.logger.log("Sending replay events failed: $e.")
+                }
+            }
+        } catch (e: Throwable) {
+            config.logger.log("Scheduling replay events failed: $e.")
+        }
+    }
+
+    private fun sendPendingEvents(): Boolean {
+        if (pendingEvents.isEmpty()) return false
+        val events = pendingEvents.toList()
+        val sessionId = pendingSessionId
+        val postHog = pendingPostHog
+        val queue = pendingQueue
+        val epoch = pendingEpoch
+        // Cleared first, so a batch that can't be sent is dropped instead of growing.
+        pendingEvents.clear()
+        pendingSessionId = null
+        pendingPostHog = null
+        pendingQueue = null
+        if (sessionId == null || postHog == null) return false
+        // Uninstalled (close, opt-out) or reinstalled since: the batch belongs to that installation.
+        if (this.postHog !== postHog) return false
+        // Read-only session lookup: a timer must not rotate the session.
+        if (PostHogSessionManager.peekSessionId()?.toString() != sessionId) return false
+        // A setup since installed another queue, or the replay buffer these records were taken
+        // for has been discarded.
+        if (this.replayQueue !== queue || (queue?.bufferEpoch ?: 0) != epoch) return false
+        // The frame path's gate, or the session an explicit stop() ended.
+        val finalizingStop =
+            synchronized(decorViews) {
+                when {
+                    isActive() && replaySessionId == sessionId -> false
+                    stoppedSessionId == sessionId -> true
+                    else -> return false
+                }
+            }
+        if (finalizingStop && config.remoteConfigHolder?.isSessionReplayFlagActive() != true) return false
+        val properties =
+            mutableMapOf<String, Any>(
+                "\$snapshot_data" to events,
+                "\$snapshot_source" to "mobile",
+                "\$session_id" to sessionId,
+                "\$window_id" to sessionId,
+            )
+        if (!finalizingStop) {
+            postHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties, timestamp = Date(events.first().timestamp))
+            return true
+        }
+        // Recording is already off, so the core would leave out the distinct_id it adds to an
+        // active recording's snapshots, and the replay queue would drop the batch.
+        properties["distinct_id"] = postHog.distinctId()
+        finalizingStopCapture.set(epoch)
+        try {
+            postHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties, timestamp = Date(events.first().timestamp))
+        } finally {
+            finalizingStopCapture.remove()
+        }
+        return true
+    }
+
+    /** Sends the buffered records now, so a backgrounded app doesn't hold them. */
+    internal fun onAppBackgrounded() {
+        submitSendAndFlush()
+    }
+
+    // Critical memory pressure can end with the system killing the app, losing the batch held in
+    // memory, so it goes to the replay queue, which keeps it on disk for the next launch. No network
+    // flush: the upload's allocations would add to the pressure, and the queue sends it later anyway.
+    // Android 14+ only reports UI_HIDDEN and BACKGROUND, which match too but find the batch backgrounding already sent.
+    private val memoryCallbacks =
+        object : ComponentCallbacks2 {
+            // The levels are deprecated in API 35 because 34+ stops sending them, not replaced.
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) submitSend()
+            }
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun onLowMemory() {
+                submitSend()
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) {}
+        }
+
+    private var memoryCallbacksContext: Context? = null
+
+    // Called on the main thread: only queues the send on the replay executor.
+    private fun submitSend() {
+        try {
+            executor.submit {
+                try {
+                    sendPendingEvents()
+                } catch (e: Throwable) {
+                    config.logger.log("Sending replay events failed: $e.")
+                }
+            }
+        } catch (e: Throwable) {
+            config.logger.log("Scheduling replay events failed: $e.")
+        }
+    }
+
+    /**
+     * Sends the pending batch to the replay queue before an uncaught exception ends the process, so
+     * the flush that follows or the next launch delivers it. Runs on the crashing thread and waits at
+     * most [timeoutMs] for the replay executor; a crash on the executor itself sends inline.
+     */
+    @PostHogInternal
+    override fun sendPendingReplayEvents(timeoutMs: Long) {
+        // Not installed, or uninstalled (close, opt-out): no batch could be sent.
+        if (postHog == null) return
+        try {
+            // The batch is this thread's own state, and waiting on the executor would wait on itself.
+            if (Thread.currentThread() === batchThread) {
+                sendPendingEvents()
+                return
+            }
+            // Runs after any records already handed to the executor, so they go too.
+            executor.submit {
+                try {
+                    sendPendingEvents()
+                } catch (e: Throwable) {
+                    config.logger.log("Sending replay events failed: $e.")
+                }
+            }.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: Throwable) {
+            // A busy executor (a capture in flight) times out; the send may still finish before exit.
+            config.logger.log("Sending replay events before the crash failed: $e.")
         }
     }
 
@@ -1102,6 +1388,14 @@ public class PostHogReplayIntegration(
         } catch (e: Throwable) {
             config.logger.log("Session Replay setup failed: $e.")
         }
+
+        try {
+            val appContext = context.applicationContext ?: context
+            appContext.registerComponentCallbacks(memoryCallbacks)
+            memoryCallbacksContext = appContext
+        } catch (e: Throwable) {
+            config.logger.log("Registering the replay memory callbacks failed: $e.")
+        }
     }
 
     @Synchronized
@@ -1121,6 +1415,8 @@ public class PostHogReplayIntegration(
             replaySessionId = null
 
             Curtains.onRootViewsChangedListeners -= onRootViewsChangedListener
+            memoryCallbacksContext?.unregisterComponentCallbacks(memoryCallbacks)
+            memoryCallbacksContext = null
 
             // Snapshot first: clearViewListeners removes entries, which would structurally
             // modify the map mid-iteration.
@@ -1483,11 +1779,20 @@ public class PostHogReplayIntegration(
 
     internal fun Drawable.shouldMaskDrawable(): Boolean {
         return when (this) {
-            is InsetDrawable, is ColorDrawable, is VectorDrawable, is GradientDrawable, is LayerDrawable -> false
+            is ColorDrawable, is VectorDrawable, is GradientDrawable -> false
+            is InsetDrawable -> drawable?.shouldMaskDrawable() == true
+            is LayerDrawable -> hasMaskableLayer()
             // otherwise its not accessible anyway
             is BitmapDrawable -> bitmap?.isValid() == true
             else -> true
         }
+    }
+
+    private fun LayerDrawable.hasMaskableLayer(): Boolean {
+        for (index in 0 until numberOfLayers) {
+            if (getDrawable(index)?.shouldMaskDrawable() == true) return true
+        }
+        return false
     }
 
     /**
@@ -1602,8 +1907,19 @@ public class PostHogReplayIntegration(
     }
 
     private fun TextView.shouldMaskTextView(ancestorUnmasked: Boolean = false): Boolean {
-        // inputType is 0-based
-        return this.isTextInputSensitive(ancestorUnmasked) || passwordInputTypes.contains(inputType - 1)
+        return this.isTextInputSensitive(ancestorUnmasked) || isPasswordInputType()
+    }
+
+    // inputType packs a class, a variation and flags, so compare the class and variation only.
+    private fun TextView.isPasswordInputType(): Boolean {
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return when (inputType and InputType.TYPE_MASK_CLASS) {
+            // URI fields are masked on purpose, matching iOS and Flutter, until the wider sensitive-input check (#1039) lands.
+            InputType.TYPE_CLASS_TEXT ->
+                variation in textPasswordVariations || variation == InputType.TYPE_TEXT_VARIATION_URI
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
     }
 
     // poisoned = the rect list may be incomplete (a rendered view had unknowable geometry, or
@@ -3160,6 +3476,7 @@ public class PostHogReplayIntegration(
                         resetSessionStateIfNeeded(currentSessionId, force = !resumeCurrent)
                         pixelCopyBitmapBuffer.open()
                         isSessionReplayActive = true
+                        stoppedSessionId = null
                         true
                     }
                 }
@@ -3203,14 +3520,28 @@ public class PostHogReplayIntegration(
     }
 
     override fun stop() {
-        stopRecording(resetManualStart = true)
+        // An explicit stop sends the records batched before it.
+        if (stopRecording(resetManualStart = true, explicit = true)) {
+            submitSendAndFlush()
+        }
     }
 
-    private fun stopRecording(resetManualStart: Boolean = false) {
+    // Returns whether an explicit stop ended a recording whose pending batch it finalizes.
+    private fun stopRecording(
+        resetManualStart: Boolean = false,
+        explicit: Boolean = false,
+    ): Boolean {
+        var finalizes = false
         synchronized(pixelCopyBitmapBuffer) {
             synchronized(decorViews) {
                 if (resetManualStart) {
                     startedWithAutomaticDisabled = false
+                }
+                // Not while the first remote config is pending: the batch would be cleared with the
+                // buffered frames. Volatile reads and the session lock only.
+                if (explicit && isSessionReplayActive && !awaitingFirstRemoteConfig) {
+                    stoppedSessionId = PostHogSessionManager.peekSessionId()?.toString()
+                    finalizes = stoppedSessionId != null
                 }
                 isSessionReplayActive = false
                 snapshotGeneration++
@@ -3222,6 +3553,7 @@ public class PostHogReplayIntegration(
                 decorViews.values.forEach { it.drawState.invalidateMaskCapture() }
             }
         }
+        return finalizes
     }
 
     override fun isActive(): Boolean {
@@ -3596,12 +3928,16 @@ public class PostHogReplayIntegration(
         // Only persist while recording is active: on a fresh-false resolve the buffer is cleared, and
         // this stops an in-flight add() that began buffering before the flag flipped from migrating the
         // stale window into the persisted queue (the migrate path bypasses the add() routing gate).
-        if (!isActive()) {
+        // A batch that finalizes an explicit stop counts as the recording's.
+        val finalizingStopEpoch = finalizingStopCapture.get()
+        if (!isActive() && finalizingStopEpoch == null) {
             return
         }
 
-        migrateBufferIfMinimumDurationMet(replayQueue)
+        migrateBufferIfMinimumDurationMet(replayQueue, finalizingStopEpoch)
     }
+
+    private fun isSessionReplayFlagActive(): Boolean = config.remoteConfigHolder?.isSessionReplayFlagActive() == true
 
     /**
      * Migrates the buffer to the persisted queue when it should flush now — no minimum duration is
@@ -3609,7 +3945,10 @@ public class PostHogReplayIntegration(
      * it buffering for the minimum-duration window. Each caller gates recording first: the snapshot
      * callback on [isActive], the first-config resolve on [isRecordingPermittedForCurrentSession].
      */
-    private fun migrateBufferIfMinimumDurationMet(replayQueue: PostHogReplayQueue) {
+    private fun migrateBufferIfMinimumDurationMet(
+        replayQueue: PostHogReplayQueue,
+        finalizingStopEpoch: Long? = null,
+    ) {
         // Applies a mask flag that turned on since the last read, which schedules the buffer's clear.
         currentMaskingGeneration()
         // The buffered window is about to be discarded, so its duration must not end buffering.
@@ -3619,8 +3958,8 @@ public class PostHogReplayIntegration(
         val minimumDurationMs = synchronized(bufferingLock) { cachedMinimumDurationMs }
 
         if (minimumDurationMs == null || minimumDurationMs <= 0) {
-            synchronized(bufferingLock) { hasPassedMinimumDuration = true }
-            migrateBufferToQueueOnBackgroundThread(replayQueue)
+            if (!passMinimumDuration(replayQueue, finalizingStopEpoch)) return
+            migrateBufferToQueueOnBackgroundThread(replayQueue, finalizingStopEpoch)
             return
         }
 
@@ -3631,15 +3970,41 @@ public class PostHogReplayIntegration(
                 "[Session Replay] Minimum duration met. Migrating ${replayQueue.bufferDepth} buffered events to replay queue.",
             )
             // Flip state before migration so new snapshots don't keep entering the buffer during long-running migrations.
-            synchronized(bufferingLock) { hasPassedMinimumDuration = true }
-            migrateBufferToQueueOnBackgroundThread(replayQueue)
+            if (!passMinimumDuration(replayQueue, finalizingStopEpoch)) return
+            migrateBufferToQueueOnBackgroundThread(replayQueue, finalizingStopEpoch)
         }
     }
 
-    private fun migrateBufferToQueueOnBackgroundThread(replayQueue: PostHogReplayQueue) {
+    // A stop's batch reaches here after its recording ended: a rotation since (which resets the hold
+    // and changes the epoch under the same lock) leaves the new session's hold alone.
+    private fun passMinimumDuration(
+        replayQueue: PostHogReplayQueue,
+        finalizingStopEpoch: Long?,
+    ): Boolean =
+        synchronized(bufferingLock) {
+            if (finalizingStopEpoch != null && replayQueue.bufferEpoch != finalizingStopEpoch) return false
+            hasPassedMinimumDuration = true
+            true
+        }
+
+    // A stop's migration runs after recording is off, so it rechecks the replay flag, opt-out and
+    // that its queue is still installed when it runs: a buffered window never passed the hold, so
+    // it must not be released after an opt-out or uninstall.
+    private fun migrateBufferToQueueOnBackgroundThread(
+        replayQueue: PostHogReplayQueue,
+        finalizingStopEpoch: Long? = null,
+    ) {
         try {
             executor.submit {
                 try {
+                    if (finalizingStopEpoch != null &&
+                        (
+                            !isSessionReplayFlagActive() || config.optOut || this.replayQueue !== replayQueue ||
+                                replayQueue.bufferEpoch != finalizingStopEpoch
+                        )
+                    ) {
+                        return@submit
+                    }
                     replayQueue.migrateBufferToQueue()
                 } catch (e: Throwable) {
                     config.logger.log("Session Replay migrateBufferToQueue failed: $e.")
@@ -3893,6 +4258,9 @@ public class PostHogReplayIntegration(
         synchronized(bufferingLock) {
             if (resetMinimumDuration) {
                 hasPassedMinimumDuration = false
+                // Under the same lock: a stop's batch that checks the epoch here can't pass the
+                // minimum duration for the new session after this reset.
+                replayQueue?.advanceBufferEpoch()
             }
             awaitingFirstRemoteConfig = shouldAwaitFirstRemoteConfig()
             bufferingGeneration++
@@ -3984,8 +4352,8 @@ public class PostHogReplayIntegration(
         // Re-arming bumps the generation, which supersedes any in-flight resolveFirstRemoteConfig so
         // it can't migrate or clear this session's buffer after we've re-armed and cleared it below.
         armFirstRemoteConfigGate(resetMinimumDuration = true)
-        // Clear any buffered events from previous session
-        replayQueue?.clearBuffer()
+        // Clear any buffered events from previous session. The gate already advanced the epoch.
+        replayQueue?.clearBuffer(advanceEpoch = false)
     }
 
     internal companion object {
@@ -4004,6 +4372,11 @@ public class PostHogReplayIntegration(
         // Pre-walk re-arm attempts per capture: a screen that redraws during every attempt
         // discards this tick and retries at the next scheduled snapshot.
         private const val MAX_BASELINE_ARM_ATTEMPTS: Int = 3
+
+        // Batched replay records are sent this long after the last record, or after the first one at most.
+        private const val EVENT_BATCH_IDLE_DELAY_MS: Long = 500
+        private const val EVENT_BATCH_MAX_DELAY_MS: Long = 2_000
+        private const val EVENT_BATCH_MAX_RECORDS: Int = 100
 
         // Compose internals, matched by name in textSemantics(). Kept by consumer-rules.pro.
         private const val NODE_COORDINATOR: String = "androidx.compose.ui.node.NodeCoordinator"

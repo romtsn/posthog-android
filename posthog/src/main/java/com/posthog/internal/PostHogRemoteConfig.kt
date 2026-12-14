@@ -36,7 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * @property api the API
  * @property executor the Executor
  * @property defaultPersonPropertiesProvider the provider for default person properties
- * @property featureFlagCalledProvider the provider for capturing event info
+ * @property featureFlagCalledProvider kept for compatibility, no longer called for session replay flags
  * @property onRemoteConfigLoaded the remote config callback
  */
 @PostHogInternal
@@ -130,7 +130,8 @@ public class PostHogRemoteConfig(
     private var isFeatureFlagsLoaded = false
 
     // Bumped by clear(), so a cache hydration that read the previous identity's flags before a reset
-    // doesn't commit them after it. Guarded by featureFlagsLock.
+    // doesn't commit them after it. Written under featureFlagsLock.
+    @Volatile
     private var featureFlagsGeneration = 0
 
     // Whether a /flags response has been received this session. In-memory and reset each launch
@@ -230,32 +231,16 @@ public class PostHogRemoteConfig(
         }
     }
 
-    private class LinkedFlagExposure(
-        val key: String,
-        val value: Any,
-    )
-
-    private class RecordingDecision(
-        val active: Boolean,
-        val exposures: List<LinkedFlagExposure>,
-    )
-
-    // Pure: callers report the exposures outside featureFlagsLock, and a /flags load only after it marks the
-    // flags loaded, since the report reads flags and a read before then hydrates the stale disk cache over them.
     private fun isRecordingActive(
         featureFlags: Map<String, Any>,
         sessionRecording: Map<String, Any?>,
-    ): RecordingDecision {
+    ): Boolean {
         var recordingActive = true
-        var flagKey: String? = null
-        var flagValue: Any? = null
 
         // Check for boolean flags
         val linkedFlag = sessionRecording["linkedFlag"]
         if (linkedFlag is String) {
             val value = featureFlags[linkedFlag]
-            flagKey = linkedFlag
-            flagValue = value
             recordingActive =
                 when (value) {
                     is Boolean -> {
@@ -277,8 +262,6 @@ public class PostHogRemoteConfig(
             if (flag != null && variant != null) {
                 val value = featureFlags[flag] as? String
                 recordingActive = value == variant
-                flagKey = flag
-                flagValue = value
             } else {
                 // disable recording if the flag does not exist/quota limited
                 recordingActive = false
@@ -290,14 +273,7 @@ public class PostHogRemoteConfig(
         // is also a valid check but since we cannot check the value of the flag,
         // we consider session replay is active
 
-        val exposures =
-            if (flagKey != null && flagValue != null) listOf(LinkedFlagExposure(flagKey, flagValue)) else emptyList()
-
-        return RecordingDecision(recordingActive, exposures)
-    }
-
-    private fun reportLinkedFlagExposures(exposures: List<LinkedFlagExposure>) {
-        exposures.forEach { featureFlagCalledProvider.onFeatureFlagCalled(it.key, it.value) }
+        return recordingActive
     }
 
     @JvmName("asSingleInternalCallback")
@@ -423,8 +399,7 @@ public class PostHogRemoteConfig(
                             processSessionRecordingConfig(false)
                             sessionRecordingRemotelyDisabled = true
                         } else {
-                            // Before the no-flags clear below, so the report reads the flag details the decision used.
-                            reportLinkedFlagExposures(processSessionRecordingConfig(it.sessionRecording))
+                            processSessionRecordingConfig(it.sessionRecording)
                             sessionRecordingRemotelyDisabled = it.sessionRecording == false
                         }
                         processSurveys(it.surveys)
@@ -645,12 +620,12 @@ public class PostHogRemoteConfig(
     // Restores the full recording config from cache (survives reset), re-evaluated against current flags.
     // recordingConfig is read from the cache by the caller (off featureFlagsLock, since that read can
     // hit disk); this only re-evaluates it in memory, so it is safe to call while holding the lock.
-    private fun reevaluateSessionReplayFromCachedConfig(recordingConfig: Any?): List<LinkedFlagExposure> {
+    private fun reevaluateSessionReplayFromCachedConfig(recordingConfig: Any?) {
         if (recordingConfig == null) {
             config.logger.log("No cached session replay config to re-evaluate; replay stays disabled.")
-            return emptyList()
+            return
         }
-        return processSessionRecordingConfig(recordingConfig, persist = false)
+        processSessionRecordingConfig(recordingConfig, persist = false)
     }
 
     private fun parseMobileMasking(masking: Any?) {
@@ -664,8 +639,7 @@ public class PostHogRemoteConfig(
         // persist=true writes the config to the cache (the /config path); false only evaluates it
         // in-memory (the /flags re-arm path, which just read it from that same cache).
         persist: Boolean = true,
-    ): List<LinkedFlagExposure> {
-        var exposures = emptyList<LinkedFlagExposure>()
+    ) {
         when (sessionRecording) {
             is Boolean -> {
                 // if sessionRecording is a Boolean, its always disabled
@@ -701,10 +675,8 @@ public class PostHogRemoteConfig(
                     // path already holds it (reentrant); the /config path holds only remoteConfigLock,
                     // so this is load-bearing there.
                     synchronized(featureFlagsLock) {
-                        val decision = isRecordingActive(this.featureFlags ?: mapOf(), decisionConfig)
-                        exposures = decision.exposures
                         sessionReplayLinkedFlagConfigured = decisionConfig["linkedFlag"] != null
-                        sessionReplayFlagActive = decision.active
+                        sessionReplayFlagActive = isRecordingActive(this.featureFlags ?: mapOf(), decisionConfig)
                     }
 
                     consoleLogRecordingEnabled = it["consoleLogRecordingEnabled"] as? Boolean ?: false
@@ -729,7 +701,6 @@ public class PostHogRemoteConfig(
                 // do nothing
             }
         }
-        return exposures
     }
 
     private fun processErrorTrackingConfig(
@@ -1035,7 +1006,6 @@ public class PostHogRemoteConfig(
                 )
 
             var quotaLimited = false
-            var linkedFlagExposures = emptyList<LinkedFlagExposure>()
             response?.let {
                 // Read the cached /config values before taking featureFlagsLock: getValue can be slow
                 // (per-read deserialization of stringified configs, contention on the preferences lock
@@ -1056,7 +1026,7 @@ public class PostHogRemoteConfig(
                         // Flags are quota limited, but session replay / error tracking / capture
                         // performance config come from /config (not flags), so still re-arm them from
                         // the cache against the flags we already have, instead of leaving them disabled.
-                        linkedFlagExposures = reevaluateSessionReplayFromCachedConfig(cachedSessionReplay)
+                        reevaluateSessionReplayFromCachedConfig(cachedSessionReplay)
                         reevaluateCapturePerformanceFromCachedConfig(cachedCapturePerformance)
                         reevaluateErrorTrackingFromCachedConfig(cachedErrorTracking)
                         // The server responded and the cached config was re-armed, so this resolves the
@@ -1132,7 +1102,7 @@ public class PostHogRemoteConfig(
 
                     // /flags carries flag evaluations only; session recording config comes from
                     // /config. Re-arm from the cached config, re-evaluated against the new flags.
-                    linkedFlagExposures = reevaluateSessionReplayFromCachedConfig(cachedSessionReplay)
+                    reevaluateSessionReplayFromCachedConfig(cachedSessionReplay)
 
                     // TODO: surveys depends on remoteConfig for now
                     // otherwise surveysHandler?.onSurveysLoaded will be called multiple times
@@ -1144,14 +1114,10 @@ public class PostHogRemoteConfig(
                     reevaluateErrorTrackingFromCachedConfig(cachedErrorTracking)
 
                     // Under the same lock that wrote the flags, so a racing cache load (which
-                    // re-checks this flag under featureFlagsLock) can't overwrite them afterwards, and
-                    // so the linked flag report below already sees the flags as loaded from remote.
+                    // re-checks this flag under featureFlagsLock) can't overwrite them afterwards.
                     isFeatureFlagsLoaded = true
                     flagsLoadedFromRemote = true
                 }
-                // Outside the lock and after isFeatureFlagsLoaded, so the report's flag reads can't hydrate
-                // the disk cache over the fresh flags; before persisting, so a failed write can't skip it.
-                reportLinkedFlagExposures(linkedFlagExposures)
                 config.cachePreferences?.let { preferences ->
                     val flags = this.flags ?: mapOf()
                     preferences.setValue(FLAGS, flags)
@@ -1211,7 +1177,6 @@ public class PostHogRemoteConfig(
             }
 
             if (quotaLimited) {
-                reportLinkedFlagExposures(linkedFlagExposures)
                 if (notifyRemoteConfigLoaded) {
                     remoteConfigHasFetched.set(true)
                     notifyRemoteConfigResolved()
@@ -1303,7 +1268,6 @@ public class PostHogRemoteConfig(
     }
 
     private fun preloadSessionRecordingConfig() {
-        var linkedFlagExposures = emptyList<LinkedFlagExposure>()
         synchronized(featureFlagsLock) {
             config.cachePreferences?.let { preferences ->
                 @Suppress("UNCHECKED_CAST")
@@ -1319,9 +1283,7 @@ public class PostHogRemoteConfig(
                     sessionReplayLinkedFlagConfigured = decisionConfig["linkedFlag"] != null
                     val details = preferences.getValue(FLAGS) as? Map<*, *>
                     val successfulFlags = flags?.filterKeys { !isFailedFlag(details?.get(it)) }.orEmpty()
-                    val decision = isRecordingActive(successfulFlags, decisionConfig)
-                    sessionReplayFlagActive = decision.active
-                    linkedFlagExposures = decision.exposures
+                    sessionReplayFlagActive = isRecordingActive(successfulFlags, decisionConfig)
 
                     config.snapshotEndpoint = sessionRecording["endpoint"] as? String
                         ?: config.snapshotEndpoint
@@ -1338,7 +1300,6 @@ public class PostHogRemoteConfig(
                 }
             }
         }
-        reportLinkedFlagExposures(linkedFlagExposures)
     }
 
     private fun loadFeatureFlagsFromCache() {

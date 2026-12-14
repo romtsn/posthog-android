@@ -5,7 +5,6 @@ import com.posthog.internal.EndpointSpec
 import com.posthog.internal.PostHogApi
 import com.posthog.internal.PostHogApiEndpoint
 import com.posthog.internal.PostHogDefaultPersonPropertiesProvider
-import com.posthog.internal.PostHogFeatureFlagCalledProvider
 import com.posthog.internal.PostHogNoOpLogger
 import com.posthog.internal.PostHogOnRemoteConfigLoaded
 import com.posthog.internal.PostHogPreferences.Companion.ALL_INTERNAL_KEYS
@@ -41,7 +40,9 @@ import com.posthog.internal.executeSafely
 import com.posthog.internal.fillLibraryIdentity
 import com.posthog.internal.logIntegrationFailure
 import com.posthog.internal.personPropertiesContext
+import com.posthog.internal.replay.PostHogReplayCrashIntegration
 import com.posthog.internal.replay.PostHogSessionReplayHandler
+import com.posthog.internal.replay.RREvent
 import com.posthog.internal.serializedSize
 import com.posthog.internal.sortMapRecursively
 import com.posthog.internal.surveys.PostHogSurveysHandler
@@ -55,6 +56,7 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 private const val PUSH_NOTIFICATION_OPENED_EVENT = "\$push_notification_opened"
 private const val MAX_DEBUG_ERROR_LENGTH = 500
@@ -64,6 +66,10 @@ private const val APP_LANGUAGE = "\$app_language"
 // is always sent and never cached, as no real hash is empty.
 private const val UNHASHABLE_PERSON_PROPERTIES = ""
 private const val REPLAY_DEBUG_PROPERTIES_INTERVAL_MILLIS = 30_000L
+
+// How long a crashing thread waits for the replay executor to send its pending batch: bounded, so a
+// busy executor can't hold up the app's own crash handling.
+private const val CRASH_REPLAY_SEND_TIMEOUT_MS = 300L
 
 // Kept on every event because the app reads them per event; the rest of the replay debug bundle is throttled.
 private val REQUIRED_REPLAY_DEBUG_PROPERTY_KEYS =
@@ -218,6 +224,11 @@ public class PostHog private constructor(
 
     @Volatile
     private var sessionReplayHandler: PostHogSessionReplayHandler? = null
+
+    // Sends the replay's pending batch on a crash autocapture doesn't capture. Kept out of the
+    // integrations list so it links into the handler chain after them and unlinks around them:
+    // both handlers only unlink while on top of the chain.
+    private var replayCrashIntegration: PostHogReplayCrashIntegration? = null
 
     // Whether the app wants session replay on, so optIn restarts it: the sessionReplay config at setup,
     // then the app's own start/stop calls made while opted in. Internal stops don't change it.
@@ -440,9 +451,8 @@ public class PostHog private constructor(
                         remoteConfigExecutor,
                         PostHogDefaultPersonPropertiesProvider { getDefaultPersonProperties() },
                         onRemoteConfigLoaded,
-                        PostHogFeatureFlagCalledProvider { key, value ->
-                            sendFeatureFlagCalled(key = key, value = value)
-                        },
+                        // featureFlagCalledProvider: unused, kept for binary compatibility
+                        null,
                     )
 
                 // The persisted OPT_OUT is resolved lazily by isOptedOut(): at this point
@@ -492,7 +502,14 @@ public class PostHog private constructor(
                 }
 
                 config.addIntegration(sendCachedEventsIntegration)
-                config.addIntegration(PostHogErrorTrackingAutoCaptureIntegration(config))
+                val errorTrackingAutoCapture = PostHogErrorTrackingAutoCaptureIntegration(config)
+                config.addIntegration(errorTrackingAutoCapture)
+                replayCrashIntegration =
+                    if (config.sessionReplay) {
+                        PostHogReplayCrashIntegration(config, errorTrackingAutoCapture::capturesUncaughtExceptions)
+                    } else {
+                        null
+                    }
 
                 legacyPreferences(config, config.serializer)
 
@@ -625,6 +642,13 @@ public class PostHog private constructor(
                 config.logIntegrationFailure(it.javaClass.name, e)
             }
         }
+        replayCrashIntegration?.let {
+            try {
+                it.install(this)
+            } catch (e: Throwable) {
+                config.logIntegrationFailure(it.javaClass.name, e)
+            }
+        }
     }
 
     private fun cachedSurveys(): List<Survey>? =
@@ -638,6 +662,7 @@ public class PostHog private constructor(
     private fun uninstallIntegrations() {
         stopSessionReplay()
         val config = config ?: return
+        uninstallReplayCrashIntegration(config)
         config.integrations.forEach {
             try {
                 it.uninstall()
@@ -650,6 +675,17 @@ public class PostHog private constructor(
             } catch (e: Throwable) {
                 config.logger.log("Integration ${it.javaClass.name} failed to uninstall: $e.")
             }
+        }
+        // Autocapture linked above it later (a remote config turning it on) kept it from unlinking;
+        // autocapture has unlinked now, so it's back on top.
+        uninstallReplayCrashIntegration(config)
+    }
+
+    private fun uninstallReplayCrashIntegration(config: PostHogConfig) {
+        try {
+            replayCrashIntegration?.uninstall()
+        } catch (e: Throwable) {
+            config.logger.log("Integration ${PostHogReplayCrashIntegration::class.java.name} failed to uninstall: $e.")
         }
     }
 
@@ -2824,6 +2860,10 @@ public class PostHog private constructor(
         if (remoteConfig == null) {
             return
         }
+        // capture() drops the event while disabled or opted out; marking it called would suppress the next exposure
+        if (!enabled || isOptedOut()) {
+            return
+        }
         val effectiveSendFeatureFlagEvent =
             sendFeatureFlagEvent
                 ?: config?.sendFeatureFlagEvent
@@ -3372,6 +3412,31 @@ public class PostHog private constructor(
         return sessionReplayHandler?.isActive() == true && isSessionActive()
     }
 
+    // For the network interceptor: hands replay plugin records to the replay handler to send.
+    internal fun captureReplayEvents(events: List<RREvent>): Boolean = sessionReplayHandler?.captureReplayEvents(events) == true
+
+    // For the uncaught exception handler, before its flush: the replay's pending batch would
+    // otherwise die with the process.
+    internal fun sendPendingReplayEventsBeforeCrash() {
+        if (!isEnabled()) return
+        val handler = sessionReplayHandler ?: return
+        try {
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CRASH_REPLAY_SEND_TIMEOUT_MS)
+            handler.sendPendingReplayEvents(CRASH_REPLAY_SEND_TIMEOUT_MS)
+            // The send only hands the batch to the replay queue, which writes it to disk on its own
+            // executor: wait for that too, within the same budget.
+            val remainingNanos = deadline - System.nanoTime()
+            if (remainingNanos > 0) {
+                replayExecutor.submit {}.get(remainingNanos, TimeUnit.NANOSECONDS)
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: Throwable) {
+            // A busy queue times out; the write may still finish before the process exits.
+            config?.logger?.log("Sending replay events before the crash failed: $e.")
+        }
+    }
+
     private fun shouldRecordSession(): Boolean {
         val sessionId = PostHogSessionManager.getActiveSessionId()?.toString()
         if (sessionId != null) {
@@ -3864,6 +3929,8 @@ public class PostHog private constructor(
         override fun isSessionReplayActive(): Boolean {
             return shared.isSessionReplayActive()
         }
+
+        internal fun captureReplayEvents(events: List<RREvent>): Boolean = (shared as? PostHog)?.captureReplayEvents(events) == true
 
         override fun startSessionReplay(resumeCurrent: Boolean) {
             shared.startSessionReplay(resumeCurrent)

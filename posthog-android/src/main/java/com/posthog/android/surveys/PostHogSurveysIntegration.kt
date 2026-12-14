@@ -202,7 +202,7 @@ public class PostHogSurveysIntegration(
     /**
      * Whether a delegate that can display surveys is available. The default delegate only logs,
      * so without the Compose module or a custom delegate, skip matching: it evaluates linked
-     * flags (capturing `$feature_flag_called`) and property filters for surveys nobody can see.
+     * flags and property filters for surveys nobody can see.
      */
     private fun canRenderSurveys(): Boolean = getSurveysDelegate() !is PostHogSurveysDefaultDelegate
 
@@ -322,7 +322,7 @@ public class PostHogSurveysIntegration(
 
         // All collected flag keys must be enabled
         return allKeys.all {
-            postHog.isFeatureEnabled(it, sendFeatureFlagEvent = if (it.startsWith("survey-targeting-")) false else null)
+            postHog.isFeatureEnabled(it, sendFeatureFlagEvent = false)
         } && matchesLinkedFlagVariant(survey, postHog)
     }
 
@@ -491,7 +491,7 @@ public class PostHogSurveysIntegration(
                     if (responseContext.resetGeneration != resetGeneration) return@onSurveyResponse null
 
                     // Send completion event if survey is finished
-                    if (shouldSendResponse(originalSurvey, activeSurveyCompleted)) {
+                    if (shouldSendResponse(originalSurvey, activeSurveyCompleted, currentSurveyResponses)) {
                         surveySentEvent(responseContext, currentSurveyResponses.toMap(), nextQuestion.isSurveyCompleted, distinctId)
                     } else {
                         null
@@ -722,8 +722,8 @@ public class PostHogSurveysIntegration(
             return null
         }
 
-        val selectedChoice = response.selectedChoice
-        var responseIndex = question.choices?.indexOf(selectedChoice ?: "") ?: -1
+        val selectedChoice = response.selectedChoice?.takeIf { it.isNotBlank() } ?: return null
+        var responseIndex = question.choices?.indexOf(selectedChoice) ?: -1
 
         // If the response is not found in the choices, it might be an open choice (always last)
         if (responseIndex == -1 && question.hasOpenChoice == true) {
@@ -955,7 +955,8 @@ public class PostHogSurveysIntegration(
     private fun shouldSendResponse(
         survey: Survey,
         isCompleted: Boolean,
-    ): Boolean = survey.enablePartialResponses == true || isCompleted
+        responses: Map<String, PostHogSurveyResponse>,
+    ): Boolean = isCompleted || (survey.enablePartialResponses == true && surveyHasResponses(responses))
 
     // Survey Event Methods
 
@@ -1033,7 +1034,7 @@ public class PostHogSurveysIntegration(
     ): Map<String, Any> {
         val responsesProperties =
             responses.mapNotNull { (key, response) ->
-                response.toResponseValue()?.let { value ->
+                response.answerValue()?.let { value ->
                     key to value
                 }
             }.toMap()
@@ -1058,7 +1059,15 @@ public class PostHogSurveysIntegration(
     }
 
     private fun surveyHasResponses(responses: Map<String, PostHogSurveyResponse>): Boolean {
-        return responses.values.any { it.toResponseValue() != null }
+        return responses.values.any { it.answerValue() != null }
+    }
+
+    private fun PostHogSurveyResponse.answerValue(): Any? {
+        return when (val value = toResponseValue()) {
+            is String -> value.takeIf { it.isNotBlank() }
+            is List<*> -> value.takeIf { it.isNotEmpty() }
+            else -> value
+        }
     }
 
     /**

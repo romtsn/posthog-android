@@ -1,5 +1,53 @@
 ## Next
 
+## 7.4.5
+
+### Patch Changes
+
+- 886f04d: Survey targeting checks and session replay flags no longer send `$feature_flag_called`. A survey's linked, targeting and internal targeting flags are read silently for every key, not only keys starting with `survey-targeting-`. The session replay linked flag and the flags used by v2 trigger groups are still evaluated, but the SDK no longer reports them, so they no longer count as an exposure to an experiment. For v2 trigger group flags this reverses the reporting added in posthog 7.4.0 and posthog-android 4.3.0. Reading a flag from your own code still sends the event once per flag value.
+
+## 7.4.4
+
+### Patch Changes
+
+- d197471: With `sessionReplay` enabled, session replay now sends the touches still waiting in a batch when the app crashes, even without exception autocapture, and when the system reports critical memory pressure (Android 13 and lower), so the replay leading up to a crash or a low-memory kill isn't lost.
+
+## 7.4.3
+
+### Patch Changes
+
+- e1115b7: Session replay now caps each `/s/` request at about 0.9 MB of uncompressed snapshots, as posthog-js does, so a request of large screenshots isn't rejected for being too big. Snapshots past the cap go in the next request, and a snapshot larger than the cap on its own is still sent alone. The queue also flushes as soon as that many bytes are waiting, before `flushAt` snapshots are queued.
+
+## 7.4.2
+
+### Patch Changes
+
+- 4c0f09a: Session replay sends console logs and network requests right away again, together with any touches still waiting to be sent, instead of holding them for up to 2 seconds. Only touches are batched. When the app crashes with an uncaught exception, the touches still waiting are sent to the replay queue before the crash is flushed, waiting at most 300 ms. Native crashes, ANRs and the process being killed still lose them.
+
+## 7.4.1
+
+### Patch Changes
+
+- 0a353ae: Session replay now sends recorded touches, console logs and network requests in batches instead of one `$snapshot` event each, so busy sessions (drawing, stylus input, chatty logs or network traffic) write far fewer event files to disk. A batch is sent when these records pause for 500 ms, every 2 seconds while they keep coming, when the app goes to the background, and when the app calls `stopSessionReplay()`. Records still waiting to be sent when the session changes, when remote config turns recording off, or when the replay discards what it was holding (at most the last 0.5 to 2 seconds) are dropped. So are records still waiting when the app calls `close()`, which turns the SDK off before they are sent.
+
+## 7.4.0
+
+### Minor Changes
+
+- 5b3cfbd: Session replay v2 trigger groups now send `$feature_flag_called` for each flag a group uses, once per flag and not once per group, like the v1 linked flag. This reverses the behavior released in posthog 7.1.0 and posthog-android 4.1.0, which sent no event for v2 flag legs. It applies even when session replay is off in the app, and adds up to one event per flag key and value per launch. A user whose SDK evaluates the group flag now counts as exposed to an experiment on that flag. Until `/flags` responds, the first report of a launch can carry a cached or bootstrapped flag value. The event follows `sendFeatureFlagEvent` and the existing per-value dedupe, so a flag key and value sends no event when it was already reported since the last reset, for example by an app flag read. Under React Native the JavaScript SDK reports these flags and the linked flag, so the native SDK sends none for them.
+
+### Patch Changes
+
+- 5b3cfbd: A feature flag read or a session replay linked flag report while the SDK is opted out no longer marks the flag value as reported, so the first read after `optIn()` sends `$feature_flag_called`. The same holds for a linked flag report made while the SDK is disabled, during a `setup()` after `close()`.
+
+## 7.3.0
+
+### Minor Changes
+
+- 31ffb28: Optional survey questions (open text, rating, single choice and multiple choice) now keep Submit disabled until the question has an answer, and show a separate low-emphasis Skip button below it. Skip sends the empty response (no text, rating or choice selected) and discards any answer already entered. Optional questions that submit automatically when an answer is selected also show Skip. Required and link questions are unchanged. The Skip label is configured with the new `skipButtonText` appearance field (default "Skip"), which can be localized through `translations[lang].skipButtonText`. It is exposed on `SurveyAppearance`, `SurveyTranslation` and `PostHogDisplaySurveyAppearance` for custom survey delegates.
+  
+  Skipping an optional single-choice question that has an open choice no longer follows the open choice's branch; it moves to the next question, or ends the survey on the last one. Blank text and empty choice lists, including ones a wrapper SDK such as Flutter passes in, are now recorded as unanswered, so they no longer appear as responses or mark a dismissed survey as partially completed. With partial responses enabled, skipping questions before anything is answered no longer sends an empty `survey sent` event.
+
 ## 7.2.7
 
 ### Patch Changes
