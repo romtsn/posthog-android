@@ -1,5 +1,54 @@
 ## Next
 
+## 4.4.0
+
+### Minor Changes
+
+- 7610f47: Add `PostHog.captureAppFunction`, an extension on `PostHogInterface`, to capture `$app_action_invoked` when an agent or another app calls your Android App Functions.
+
+## 4.3.13
+
+### Patch Changes
+
+- 43c7712: Fix session replay recording nothing on Compose UI 1.13 when `maskAllImages` is on
+
+## 4.3.12
+
+### Patch Changes
+
+- 48973ba: `getAllFeatureFlags()` now returns the flags cached from the previous session before the first flag load, and events and logs captured once that cache has loaded carry them. It returns `null` instead of an empty list when no flags are cached, and a session replay linked flag is now checked against the cached flags until the first flag load, so replay can start before it.
+
+## 4.3.11
+
+### Patch Changes
+
+- 510c518: Drop a `/flags` response that was still in flight when `reset()` ran, so the new identity is no longer served or persisted the previous identity's flags. A reload queued before `reset()` is also skipped.
+
+## 4.3.10
+
+### Patch Changes
+
+- b6763d6: Fix an ANR on Android where `setup()` waited on the main thread while registering for network changes
+
+## 4.3.9
+
+### Patch Changes
+
+- e43eb5a: testing release
+
+## 4.3.8
+
+### Patch Changes
+
+- df398aa: Fix slow `setup()` and ANRs on Android when many feature flag payloads are cached, unless setup reads a flag for session replay (a linked flag or v2 trigger groups) or a cached survey
+
+## 4.3.7
+
+### Patch Changes
+
+- e5fa4de: Fix ANRs on Android 13+ where reading network time blocked the main thread during `setup()` and touch handling
+- e5fa4de: Fix an ANR in session replay where the first draw initialized Jetpack Compose classes on the main thread
+
 ## 4.3.6
 
 ### Patch Changes

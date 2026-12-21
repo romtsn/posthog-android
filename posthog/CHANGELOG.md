@@ -1,5 +1,35 @@
 ## Next
 
+## 7.4.10
+
+### Patch Changes
+
+- 5bec350: Make the shared flag definition cache provider more robust. Cached data without a `flags` list, or with a flag whose key is missing, blank or not a string, or that has no filters, is ignored instead of clearing loaded definitions. `minimal_flag_called_events` is kept when definitions pass through the cache, and only a JSON `true` turns it on: any other value counts as off and no longer drops the cached definitions. `$feature_flag_called` events are now minimal when the flag is not linked to an experiment and the source that evaluated it enables minimal events: the definitions (from the API or the cache) for locally evaluated flags read from an `evaluateFlags` snapshot, and the `/flags` response for flags evaluated remotely. The deprecated single-flag getters still send full events for locally evaluated flags. A `PostHogFeatureFlagEvaluations` snapshot keeps the setting it was evaluated with. A failed cache read after a `304 Not Modified` response no longer rewrites the cache. Provider failures are logged as warnings even when debug logging is off. Methods of `PostHogBlockingFlagDefinitionCacheProvider` now run on their own threads, so the 10 second provider timeout applies to them. While a timed-out call is still running, later calls fail right away instead of waiting for the timeout again. An instance without a personal API key no longer logs key messages when the cache is empty.
+
+## 7.4.9
+
+### Patch Changes
+
+- 48973ba: `getAllFeatureFlags()` now returns the flags cached from the previous session before the first flag load, and events and logs captured once that cache has loaded carry them. It returns `null` instead of an empty list when no flags are cached, and a session replay linked flag is now checked against the cached flags until the first flag load, so replay can start before it.
+
+## 7.4.8
+
+### Patch Changes
+
+- 510c518: Drop a `/flags` response that was still in flight when `reset()` ran, so the new identity is no longer served or persisted the previous identity's flags. A reload queued before `reset()` is also skipped.
+
+## 7.4.7
+
+### Patch Changes
+
+- e43eb5a: testing release
+
+## 7.4.6
+
+### Patch Changes
+
+- df398aa: Fix slow `setup()` and ANRs on Android when many feature flag payloads are cached, unless setup reads a flag for session replay (a linked flag or v2 trigger groups) or a cached survey
+
 ## 7.4.5
 
 ### Patch Changes
