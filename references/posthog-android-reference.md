@@ -203,6 +203,22 @@ val httpClient = OkHttpClient.Builder()
 
 Use exact hostnames, with no protocol, path, port or wildcard subdomain. Matching requests include `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` only when their values are available.
 
+With session replay, the interceptor also records network timing. The SDK's own ingestion requests and WebSocket upgrades are not recorded, and the user name, password and `#fragment` are removed from the recorded URL. `duration` ends when the response body is fully read or closed (or at the response headers when there is no body to read), so a body the app never reads or closes is not recorded. `transferSize` is omitted on an early close or mid-body read failure.
+
+To include request and response headers or bodies in session replay, turn on the matching options on `config.sessionReplayConfig` and enable header or payload capture in your PostHog project settings:
+
+```kotlin
+import com.posthog.PostHogMaskCapturedNetworkRequest
+
+config.sessionReplayConfig.captureNetworkHeaders = true
+config.sessionReplayConfig.captureNetworkBodies = true
+config.sessionReplayConfig.maskCapturedNetworkRequest = PostHogMaskCapturedNetworkRequest { request ->
+    if (request.url.contains("/login")) null else request
+}
+```
+
+Both options default to `false` and require network timing capture to be active and session replay to stay continuously active from request start until the record is batched. Sensitive headers (including `Authorization`, cookies, API keys, CSRF tokens, `Location`, AppCheck, and JWT headers) are replaced with `"redacted"`; binary, protobuf/gRPC, `text/event-stream`, undecoded compressed, invalid-text, and non-whitespace ASCII control-character bodies, as well as one-shot or duplex request bodies, are skipped; denied analytics hosts and bodies over 1,000,000 bytes are replaced with placeholder markers; and a default scrubber redacts common secret keywords, payment card numbers, and US Social Security numbers when `maskCapturedNetworkRequest` is not set. Post-copy redaction and `maskCapturedNetworkRequest` run off the HTTP thread on a bounded serial background queue (at most 32 pending records and 16,000,000 copied body bytes). Setting `maskCapturedNetworkRequest` replaces the default body scrubber; returning `null` drops the record. Because `PostHogOkHttpInterceptor` runs as an OkHttp application interceptor, headers added later by OkHttp internals (such as `Content-Length` from `RequestBody`, `Cookie` from a `CookieJar`, `Accept-Encoding`, `Host`, and the default `User-Agent`) and requests made outside the configured `OkHttpClient` are not captured; `Content-Type` from `RequestBody.contentType()` is captured when no explicit `Content-Type` header is set. When `captureNetworkBodies` is enabled, eligible streaming and multipart `RequestBody` instances are wrapped passively during `writeTo` (immutable `FormBody` instances are read without wrapping), so register `PostHogOkHttpInterceptor` as the last application interceptor (after any interceptor inspecting concrete `RequestBody` subclasses like `MultipartBody`). When no retry or redirect changes the request, `response.request` is restored to the original request for callers and upstream application interceptors; when an `Authenticator`, network interceptor, or body-preserving redirect rebuilds the request, `response.request.body` is unwrapped back to the original `RequestBody` while preserving the final URL, method, headers, and tags. OkHttp network interceptors (`addNetworkInterceptor`) and `Authenticator`s themselves still observe the wrapped `RequestBody` on non-`FormBody` requests while `captureNetworkBodies` is enabled.
+
 ### Permissions
 
 The SDK declares `android.permission.INTERNET` and `android.permission.ACCESS_NETWORK_STATE`, and Android's manifest merger adds them to your app. It doesn't declare or need an Android `Service`.
@@ -373,7 +389,7 @@ Captures an AI observability event, such as `$ai_generation`, `$ai_span`, `$ai_t
 
 Takes the same arguments as capture, merges properties in the same order and goes through the same `beforeSend` hooks. The event is queued on disk separately from other events and sent unchanged: the SDK doesn't redact or truncate prompts, outputs or media. PostHog drops an event sent here whose name doesn't start with `$ai_`, and the SDK logs a debug message when it's given one. capture never sends events here, even ones named `$ai_*`.
 
-AI events use PostHogConfig.flushAt, PostHogConfig.maxBatchSize and PostHogConfig.flushIntervalSeconds, like other events, and PostHogConfig.captureAiCompression, PostHogConfig.captureAiMaxQueueSize and PostHogConfig.captureAiTimeout instead of `compression`, `maxQueueSize` and the default timeouts. A serialized event over PostHogConfig.captureAiMaxEventBytes (8 MiB + 64 KiB by default) is dropped, with a log line naming the event and the limit. Requests carry up to about 5 MiB of events, and the SDK sends as soon as that much is queued. Up to 50 MiB of AI events are kept on disk; beyond that, the oldest are dropped.
+AI events use PostHogConfig.flushAt, PostHogConfig.maxBatchSize and PostHogConfig.flushIntervalSeconds, like other events, and PostHogConfig.captureAiCompression, PostHogConfig.captureAiMaxQueueSize and PostHogConfig.captureAiTimeout instead of `compression`, `maxQueueSize` and the default timeouts. A serialized event over the limit PostHog reports for the project, or PostHogConfig.captureAiMaxEventBytes when that is lower, is sent without its AI content, and dropped with a log line naming the event and the limit if it is still over. Requests carry up to about 5 MiB of events, and the SDK sends as soon as that much is queued. Up to 50 MiB of AI events are kept on disk; beyond that, the oldest are dropped.
 
 The size check serializes the event on the calling thread, so call this off the main thread for large payloads such as images.
 
@@ -1350,6 +1366,31 @@ Bootstrap identity applies to the very first session. An anonymous bootstrap (is
 - `val featureFlags: Map<String, Any>? = null`: Feature flag values served until the first `/flags` response arrives, keyed by flag key. Each value is a Boolean for boolean flags or a String for multivariate flags. Only enabled values are served — `true` or a non-empty String; a `false` or empty-string entry is treated as not bootstrapped (matching posthog-js's `!!value` check) and dropped, indistinguishable from a key that was never provided. Values must be JSON-serializable; any non-serializable entry (e.g. NaN) is dropped with a logged warning rather than surfaced.
 - `val isIdentifiedId: Boolean = false`: Whether distinctId represents an already-identified user.
 
+### `PostHogCapturedNetworkRequest`
+
+```kotlin
+class PostHogCapturedNetworkRequest @JvmOverloads constructor(var url: String, var method: String, var statusCode: Int? = null, var requestHeaders: MutableMap<String, String>? = null, var responseHeaders: MutableMap<String, String>? = null, var requestBody: String? = null, var responseBody: String? = null, var timestamp: Long = 0, var duration: Long = 0, var transferSize: Long? = null)
+```
+
+A network request captured for session replay, passed to PostHogMaskCapturedNetworkRequest after mandatory privacy cleaning has been applied.
+
+Callers may mutate properties in place or return a new PostHogCapturedNetworkRequest instance from PostHogMaskCapturedNetworkRequest.mask.
+
+toString summarizes request metadata, header counts, and body lengths without printing header or body contents.
+
+#### Properties
+
+- `var duration: Long`: Request duration in milliseconds.
+- `var method: String`: HTTP request method (for example, `"GET"` or `"POST"`).
+- `var requestBody: String?`: Captured request body string (or a size/deny-list placeholder), or `null` when body capture is disabled, absent, or ineligible.
+- `var requestHeaders: MutableMap<String, String>?`: Captured request headers with lowercase names and sensitive values replaced by `"redacted"`, or `null` when header capture is disabled or unavailable.
+- `var responseBody: String?`: Captured response body string (or a size/deny-list placeholder), or `null` when body capture is disabled, absent, incomplete, or ineligible.
+- `var responseHeaders: MutableMap<String, String>?`: Captured response headers with lowercase names and sensitive values replaced by `"redacted"`, or `null` when header capture is disabled or no response was received.
+- `var statusCode: Int?`: HTTP response status code, or `null` when no response was received.
+- `var timestamp: Long`: Request start timestamp in epoch milliseconds.
+- `var transferSize: Long?`: Combined request and response byte length (`0` for cache hits), or `null` when unknown or incomplete.
+- `var url: String`: Recorded request URL with any embedded user credentials and `#fragment` already removed.
+
 ### `PostHogCompression`
 
 ```kotlin
@@ -1376,7 +1417,7 @@ The SDK Config
 - `val beforeSendList: List<PostHogBeforeSend>`: The beforeSend list
 - `var bootstrap: PostHogBootstrapConfig?`: Optional bootstrap configuration that seeds identity and feature-flag state before any network request completes. Identity is seeded only on the very first launch, when nothing has been persisted yet. The feature-flag snapshot is applied on every launch as the initial layer — served immediately and taking precedence over any persisted flag cache — until the first `/flags` response replaces it (a complete response drops bootstrapped-only keys; a partial or errored one keeps the keys it did not recompute) or `reset()` drops it. See PostHogBootstrapConfig for the precedence rules.
 - `var captureAiCompression: PostHogCompression`: How the SDK compresses PostHog.captureAi request bodies, separately from compression.
-- `var captureAiMaxEventBytes: Int`: Maximum size, in bytes, of a serialized PostHog.captureAi event, measured before encryption. The SDK drops a larger event; then `captureAi` returns null and logs only the event name and the limit.
+- `var captureAiMaxEventBytes: Int`: The largest PostHog.captureAi event that you want to send, as bytes of its serialized properties. PostHog may lower it: the SDK learns the project's limit from capture, keeps it for the next launch, and uses the smaller of the two. The SDK compares the whole serialized event, measured before encryption, with this limit plus 64 KiB for the fields around the properties. In earlier versions this value bounded the whole event, so the same value now lets up to 64 KiB more through.
 - `var captureAiMaxQueueSize: Int`: Maximum number of PostHog.captureAi events kept in their on-disk queue before the oldest are dropped.
 - `var captureAiTimeout: Int`: How long, in seconds, a PostHog.captureAi request can go without network activity before it times out: its HTTP client's read and write timeouts.
 - `var compression: PostHogCompression`: How the SDK compresses request bodies before sending them to the PostHog API.
@@ -1649,6 +1690,7 @@ Configuration for PostHog error tracking.
 #### Properties
 
 - `var autoCapture: Boolean`: Enable autocapture of exceptions This feature installs an uncaught exception handler (Thread.UncaughtExceptionHandler) that will capture exceptions
+- `var captureLowMemoryKills: Boolean`: Capture the system killing the app for low memory in previous runs.
 - `var captureNativeCrashes: Boolean`: Capture native (NDK) crashes from previous runs of the app.
 - `val exceptionSteps: PostHogExceptionStepsConfig`: Configuration for exception steps (breadcrumb-style context records attached to every captured `$exception` event as `$exception_steps`).
 - `val ignoredExceptionTypes: MutableList<Class<out Throwable>>`: Throwable classes to drop during capture. The throwable and every cause in its chain are matched via Class.isInstance. Also applies to `$exception` events sent through the generic capture path (matched by class name).
@@ -2033,6 +2075,24 @@ PostHogAndroid.setup(context, config);
 - `fun addBeforeSend(hook: PostHogBeforeSendLog)`: Adds a `beforeSend` hook that can mutate or drop log records before they reach the queue.
 - `fun removeBeforeSend(hook: PostHogBeforeSendLog)`: Removes a previously-added `beforeSend` hook. Pass the same lambda reference you originally registered.
 
+### `PostHogMaskCapturedNetworkRequest`
+
+```kotlin
+fun interface PostHogMaskCapturedNetworkRequest
+```
+
+Callback invoked to inspect, redact, or drop a captured network request before it is recorded for session replay.
+
+mask runs sequentially on a background SDK thread (not the main thread or the HTTP caller thread). Implementations must be thread-safe when accessing shared application state.
+
+Mandatory privacy cleaning — own-ingestion filtering, URL credential and `#fragment` removal, sensitive header redaction, body eligibility checks, host deny-list replacement, and body size limits — runs before mask and is not reapplied to the returned PostHogCapturedNetworkRequest. Supplying this callback replaces the default body scrubber.
+
+Return the same (optionally mutated) or a new PostHogCapturedNetworkRequest instance to record it, or `null` to drop the network record. If mask throws, the record is dropped without affecting the application's HTTP call and a diagnostic message is logged at most once per interceptor.
+
+#### Functions
+
+- `fun mask(request: PostHogCapturedNetworkRequest): PostHogCapturedNetworkRequest?`: Masks or filters request before it is recorded for session replay.
+
 ### `PostHogMaskModifier`
 
 ```kotlin
@@ -2067,7 +2127,9 @@ class PostHogOkHttpInterceptor(captureNetworkTelemetry: Boolean = true, postHog:
 
 Interceptor that captures network telemetry for session replay and, when PostHogConfig.tracingHeaders is configured, injects PostHog tracing headers into matching OkHttp requests.
 
-Install this interceptor on each okhttp3.OkHttpClient whose requests should be captured or annotated with tracing headers.
+Install this interceptor on each okhttp3.OkHttpClient whose requests should be captured or annotated with tracing headers. When `captureNetworkBodies` is enabled, eligible streaming and multipart RequestBody instances are wrapped passively during `writeTo` (immutable FormBody instances are read without wrapping), so register this interceptor as the last application interceptor — after any interceptor that inspects concrete RequestBody subclasses such as MultipartBody. When no retry or redirect changes the request, `response.request` is restored to the original request for callers and upstream application interceptors; when an okhttp3.Authenticator, network interceptor, or body-preserving redirect rebuilds the request, `response.request.body` is unwrapped back to the original RequestBody while preserving the final URL, method, headers, and tags. OkHttp network interceptors (`addNetworkInterceptor`) and okhttp3.Authenticators themselves still observe the wrapped RequestBody on non-FormBody requests while `captureNetworkBodies` is enabled.
+
+Recorded requests exclude the SDK's own ingestion requests and WebSocket upgrades. The recorded URL strips any user name, password, and `#fragment`. Recorded duration ends when the response body is fully read or closed (or at the response headers when there is no body to read), so a body that is never read or closed is not recorded. Request and response headers and bodies can be opted into on `PostHogSessionReplayConfig` (when also enabled in remote session replay settings); post-copy cleaning and PostHogMaskCapturedNetworkRequest run off the HTTP path on a bounded serial background queue.
 
 #### Parameters
 
@@ -2106,9 +2168,12 @@ Windows that set `FLAG_SECURE` are recorded as a solid black frame, and their to
 #### Properties
 
 - `var captureLogcat: Boolean`: Enable capturing of logcat as console events Defaults to true
+- `@Volatilevar captureNetworkBodies: Boolean`: Captures HTTP request and response bodies on network requests recorded for session replay by com.posthog.PostHogOkHttpInterceptor. Defaults to `false`. Requires both this option and body capture in the project's remote session replay settings to be enabled, in addition to network timing capture and session replay staying continuously active from request start until the record is placed in a replay batch. Binary, protobuf/gRPC, `text/event-stream`, undecoded compressed, invalid-text, and non-whitespace ASCII control-character bodies, one-shot or duplex request bodies, and streamed response bodies closed before completion are skipped. Denied analytics and monitoring hosts record a deny-list marker, and bodies over `1,000,000` bytes record a size-limit marker without truncating. When maskCapturedNetworkRequest is `null`, a default scrubber redacts bodies matching payment card numbers, US Social Security numbers, or common secret keywords.
+- `@Volatilevar captureNetworkHeaders: Boolean`: Captures HTTP request and response headers on network requests recorded for session replay by com.posthog.PostHogOkHttpInterceptor. Defaults to `false`. Requires both this option and header capture in the project's remote session replay settings to be enabled, in addition to network timing capture and session replay staying continuously active from request start until the record is placed in a replay batch. Header names are normalized to lowercase, multi-value headers are joined with `", "`, and sensitive header values (such as authorization, cookies, API keys, tokens, secrets, sessions, credentials, passwords, CSRF/XSRF tokens, forwarding headers, `location`, AppCheck, and JWT headers) are replaced with `"redacted"` before maskCapturedNetworkRequest runs.
 - `var captureTouches: Boolean`: Capture touch coordinates in session replay. Defaults to true. Set before SDK setup. Runtime changes are not supported. Screenshot and view capture are unaffected. Touches inside views marked `ph-no-capture` or `postHogMask()` nodes are never recorded. Disable this when other touch positions could reveal sensitive input, such as taps on fields masked only by `maskAllTextInputs`.
 - `var maskAllImages: Boolean`: Enable masking of all images to a placeholder Defaults to true When the project's mobile replay setting turns on image masking in remote config, masking stays on even if this is false. Remote config never turns local masking off.
 - `var maskAllTextInputs: Boolean`: Enable masking of all text and text input fields Defaults to true When the project's mobile replay setting turns on text masking in remote config, masking stays on even if this is false. Remote config never turns local masking off.
+- `@Volatilevar maskCapturedNetworkRequest: PostHogMaskCapturedNetworkRequest?`: Optional callback to inspect, redact, or drop each network request recorded for session replay by com.posthog.PostHogOkHttpInterceptor. Defaults to `null`. Runs sequentially off the application's HTTP thread on a bounded serial background queue after mandatory cleaning (own-ingestion and WebSocket filtering, URL credential and `#fragment` stripping, sensitive header redaction, body eligibility checks, host deny-list replacement, and the `1,000,000`-byte body cap). Setting this callback replaces the default body keyword and pattern scrubber, and mandatory content cleaning is not re-applied to the returned value (runtime capture and lifecycle gates are re-checked after it returns). Return a com.posthog.PostHogCapturedNetworkRequest to record it, or return `null` to drop the network record from the replay. Uncaught exceptions from this callback are caught and drop the record.
 - `var sampleRate: Double?`: Local sample rate for session recording, a value between 0.0 and 1.0. When set, this takes precedence over the remote config sample rate. `null` means no local override, so the SDK uses the remote config value. Defaults to `null`.
 - `@Volatilevar screenshotColorMode: PostHogScreenshotColorMode`: Pixel format used for screenshot captures. Defaults to PostHogScreenshotColorMode.ARGB\_8888 to preserve alpha and color precision before lossy WebP compression. PostHogScreenshotColorMode.RGB\_565 uses less bitmap memory but reduces color precision and removes alpha, making transparent activity window regions appear black. In composed scenes, dialogs use ARGB\_8888 to preserve transparency. Devices that reject RGB\_565 fall back to ARGB\_8888.
 - `@Volatilevar screenshotCompressionQuality: Int`: WebP compression quality for screenshots, clamped to 0..100. Defaults to 30. Higher values generally retain more detail and produce larger payloads. Compression is lossy, except on Android 10 (API 29), where the platform's legacy WebP encoder uses lossless compression at quality 100. Does not change screenshot resolution.
